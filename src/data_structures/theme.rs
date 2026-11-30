@@ -3,7 +3,7 @@ use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding};
 
-use super::{Commit, Glyphs, GraphRow, RefKind};
+use super::{Commit, Glyphs, GraphRow, Palette, RefKind};
 use crate::helpers::{color, pad, pad_left, relative_age, short_oid, str_width};
 
 /// Palette and glyphs (§9). Dark ground, amber accent, cyan for branch names.
@@ -23,26 +23,42 @@ pub struct Theme {
     /// Background of the dimmed screen behind the error dialog.
     pub shade: Color,
     pub g: Glyphs,
+    /// The scheme these colors come from.
+    pub palette: &'static Palette,
+    pub truecolor: bool,
 }
 
 impl Theme {
+    /// grove's own colors.
+    #[cfg(test)]
     pub fn new(truecolor: bool, ascii: bool) -> Self {
+        Theme::from_palette(&Palette::DEFAULT, truecolor, ascii)
+    }
+
+    pub fn from_palette(p: &'static Palette, truecolor: bool, ascii: bool) -> Self {
         let c = |hex| color(hex, truecolor);
         Theme {
-            bg: c(0x0e1013),
-            bg_raised: c(0x14181d),
-            sel: c(0x1f2630),
-            border: c(0x2c323c),
-            fg: c(0xd4d7dc),
-            dim: c(0x8a919c),
-            accent: c(0xe0a85a),
-            branch: c(0x6fc3df),
-            ok: c(0x8fcf7a),
-            err: c(0xef7a6e),
-            tag: c(0xb79cf0),
-            shade: c(0x50555c),
+            bg: c(p.bg),
+            bg_raised: c(p.bg_raised),
+            sel: c(p.sel),
+            border: c(p.border),
+            fg: c(p.fg),
+            dim: c(p.dim),
+            accent: c(p.accent),
+            branch: c(p.branch),
+            ok: c(p.ok),
+            err: c(p.err),
+            tag: c(p.tag),
+            shade: c(p.shade),
             g: if ascii { Glyphs::ascii() } else { Glyphs::unicode() },
+            palette: p,
+            truecolor,
         }
+    }
+
+    /// The same glyphs and color depth with another scheme.
+    pub fn with_palette(&self, p: &'static Palette) -> Self {
+        Theme::from_palette(p, self.truecolor, self.g.ascii)
     }
 
     pub fn s(&self, fg: Color) -> Style {

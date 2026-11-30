@@ -2,7 +2,10 @@ use ratatui::Frame;
 use ratatui::crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 
-use super::{Action, ActionPopup, ConfirmModal, Ctx, Effect, ErrorDialog, HelpModal, Pager, PromptModal, QuickSwitcher, StageModal};
+use super::{
+    Action, ActionPopup, ConfirmModal, Ctx, Effect, ErrorDialog, HelpModal, Pager, PromptKind, PromptModal, QuickSwitcher, StageModal,
+    UntrackModal,
+};
 
 /// Anything drawn on top of a screen. The app keeps a stack; the top one gets keys.
 pub enum Modal {
@@ -14,6 +17,7 @@ pub enum Modal {
     Confirm(ConfirmModal),
     Pager(Pager),
     Stage(StageModal),
+    Untrack(UntrackModal),
 }
 
 impl Modal {
@@ -27,6 +31,7 @@ impl Modal {
             Modal::Confirm(m) => m.handle_key(key),
             Modal::Pager(m) => m.handle_key(key),
             Modal::Stage(m) => m.handle_key(key, ctx),
+            Modal::Untrack(m) => m.handle_key(key, ctx),
         }
     }
 
@@ -41,6 +46,7 @@ impl Modal {
             Modal::Confirm(m) => m.draw(f, body, ctx),
             Modal::Pager(m) => m.draw(f, body, ctx),
             Modal::Stage(m) => m.draw(f, body, ctx),
+            Modal::Untrack(m) => m.draw(f, body, ctx),
         }
     }
 
@@ -53,6 +59,7 @@ impl Modal {
             Modal::Prompt(m) => m.preview(ctx),
             Modal::Confirm(m) => Some(m.action.clone()),
             Modal::Stage(m) => m.preview(ctx),
+            Modal::Untrack(m) => m.preview(ctx),
             Modal::Help(_) | Modal::Pager(_) => None,
         }
     }
@@ -75,11 +82,15 @@ impl Modal {
             Modal::Switcher(_) => vec![("⏎", "switch"), ("ctrl-w", "worktree"), ("ctrl-t", "track"), ("esc", "close")],
             Modal::Error(_) => vec![("j/k", "remedy"), ("⏎", "run"), ("?", "why"), ("tab", "raw output"), ("esc", "dismiss")],
             Modal::Help(_) => vec![("j/k", "scroll"), ("esc", "close")],
+            Modal::Prompt(m) if matches!(m.kind, PromptKind::Commit { .. }) => {
+                vec![("⏎", "ok"), ("tab", "suggest"), ("↑↓", "recent"), ("esc", "cancel")]
+            }
             Modal::Prompt(_) => vec![("⏎", "ok"), ("esc", "cancel")],
             Modal::Confirm(m) if m.action.destructive => vec![("Y", "confirm"), ("esc", "cancel")],
             Modal::Confirm(_) => vec![("y", "confirm"), ("esc", "cancel")],
             Modal::Pager(_) => vec![("j/k", "scroll"), ("space", "page"), ("y", "copy"), ("q", "close")],
             Modal::Stage(_) => vec![("j/k", "move"), ("space", "toggle"), ("a", "all"), ("⏎", "stage"), ("c", "stage + commit"), ("esc", "close")],
+            Modal::Untrack(_) => vec![("space", "check"), ("⏎/→", "open"), ("←", "up"), ("type", "filter"), ("ctrl-s", "untrack"), ("esc", "close")],
         }
     }
 }

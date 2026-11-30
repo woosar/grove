@@ -10,7 +10,7 @@ use ratatui::widgets::Paragraph;
 
 use super::{
     Action, ActionPopup, Commit, CommitDetail, Ctx, Effect, GraphRow, InternalOp, Job, KeyBinding, LaneAllocator, LogFilter, Modal, Plan,
-    PromptKind, PromptModal, Snapshot, StageModal,
+    PromptKind, PromptModal, Snapshot, StageModal, UntrackModal,
 };
 use crate::helpers::{diff_file_name, keep_visible, local_date_long, nav, pad, pad_left, relative_age_long, short_oid, str_width, wrap_text};
 
@@ -253,6 +253,7 @@ impl LogScreen {
             ("v", "mark"),
             ("D", "diff marked → file"),
             ("a", "stage files"),
+            ("U", "untrack files"),
             ("m", "commit"),
             ("/", "filter"),
             ("b", "branches"),
@@ -312,6 +313,7 @@ impl LogScreen {
                     None => Effect::Message("nothing to stage — the working tree is clean".into()),
                 });
             }
+            KeyCode::Char('U') => return Some(UntrackModal::open(ctx)),
             KeyCode::Char('m') => {
                 let mut a = ctx.actions().commit();
                 a.key = KeyBinding::ch('m');

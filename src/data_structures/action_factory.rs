@@ -60,11 +60,13 @@ const HELP_STAGE_SELECTION: &str = "git add -- <paths> / git restore --staged --
 Checked files go into the index, so the next commit includes them; unchecking a staged file takes it back out. Your edits in the files are never touched. With c, the commit dialog opens once the files are staged.";
 const HELP_TAG: &str = "git tag <name> <commit>\n\nCreates a lightweight tag: a fixed name for a commit, e.g. a release. Tags aren't pushed unless you push them explicitly.";
 const HELP_COPY: &str = "Copy (grove only)\n\nCopies to the clipboard via the terminal (OSC 52). No git command runs.";
-const HELP_FETCH: &str = "git fetch --prune <remote>\n\nDownloads new commits and branches from the remote and updates the remote-tracking branches (origin/…). Never touches your branches or files. --prune drops remote-tracking branches deleted on the remote.";
-const HELP_PULL: &str = "git pull --ff-only\n\nFetches and then fast-forwards your branch to its upstream. --ff-only refuses when both sides have new commits (diverged), instead of creating a merge commit behind your back; grove then offers rebase or merge.";
+const HELP_PULL: &str = "git pull --ff-only --prune\n\nFetches and then fast-forwards your branch to its upstream. --ff-only refuses when both sides have new commits (diverged), instead of creating a merge commit behind your back; grove then offers rebase or merge. --prune drops remote-tracking branches deleted on the remote, so branches whose upstream is gone show up (X on the Branches screen deletes them).\n\nWithout an upstream (or on a detached HEAD) grove runs `git fetch --prune <remote>` instead: it downloads new commits and branches but never touches your branches or files.";
 const HELP_PUSH: &str = "git push\n\nUploads your branch's new commits to its upstream. Rejected when the remote has commits you don't (someone else pushed); pull first, or force with --force-with-lease if you rewrote history on purpose.\n\nWithout an upstream, grove runs `git push -u <remote> <branch>`, which also sets it.";
 const HELP_PREVIOUS: &str = "git switch -\n\nSwitches back to the branch you were on before.";
 const HELP_PRUNE_MERGED: &str = "git branch -d <branches…>\n\nDeletes local branches whose commits are all in the main branch. -d still refuses anything unmerged, so nothing is lost. Branches checked out in a worktree are skipped.";
+const HELP_COMMIT_PUSH: &str = "git add -A && git commit -m <message> && git push\n\nStages every change (including new and deleted files), commits it with your message and pushes the branch. Stops at the first step that fails; a rejected push (the remote has commits you don't) offers pull-then-push.\n\nWithout an upstream, the push is `git push -u <remote> <branch>`, which also sets it.\n\nUndo: u on the commit entry moves the branch back (`git reset --keep`); an already pushed commit stays on the remote.";
+const HELP_UNTRACK: &str = "git rm --cached -r -- <paths>\n\nRemoves the files from the index only: git stops tracking them, but they stay on disk untouched and show up as untracked. The next commit records them as deleted from the repository (other clones lose the file when they pull).\n\nAdd the paths to .gitignore so they don't get added again; ctrl-g in the dialog checks tracked files that .gitignore already matches.\n\nUndo before committing: `git add <paths>`.";
+const HELP_PRUNE_GONE: &str = "git branch -D <branches…>\n\nDeletes local branches whose upstream branch was deleted on the remote (shown as \"gone\"), typically after their pull request was merged. Pull (p) prunes remote-tracking branches, so gone upstreams show up after it.\n\n-D is used because squash- or rebase-merged branches don't look merged to git; the confirmation marks those as (unmerged). The current branch, the main branch and branches checked out in a worktree are skipped.\n\nUndo: grove records each branch's commit before deleting, so u recreates them all.";
 const HELP_NEW_BRANCH: &str = "git switch -c <name>\n\nCreates a branch at the current commit and switches to it. Uncommitted changes come along.";
 const HELP_PIPELINE: &str = "Run pipeline (grove only)\n\nRuns the saved command lines in order, in a shell (cmd on Windows, sh elsewhere), and stops at the first one that fails. It starts in the root of the active worktree, so relative paths work in every worktree of this repository.\n\nA step that is just `cd <dir>` carries over to the following steps, relative to where the previous step ran; a bare `cd` goes back to the worktree root. `cd x && build` affects only that one line.\n\nCommands can't read input: stdin is closed. Several pipelines can run at once, each once per worktree. Git and the rest of grove stay usable during a run; x cancels the run shown, including whatever it started. Runs aren't journaled and u can't undo them.
 
@@ -357,6 +359,35 @@ impl<'a> ActionFactory<'a> {
         action
     }
 
+    /// `X` on Branches: delete local branches whose upstream was deleted on the remote.
+    pub fn prune_gone(&self) -> Action {
+        let names: Vec<&str> = self
+            .snap
+            .local_branches()
+            .filter(|b| b.upstream_gone)
+            .filter(|b| !b.is_head && self.snap.main.as_deref() != Some(&b.name))
+            .filter(|b| !self.snap.worktrees.iter().any(|w| w.branch.as_deref() == Some(&b.name)))
+            .map(|b| b.name.as_str())
+            .collect();
+        let mut args = vec!["branch", "-D"];
+        args.extend(names.iter().copied());
+        let n = names.len();
+        let mut action = Action::new(KeyBinding::ch('X'), "prune gone", Plan::git(&args))
+            .explain(format!("deletes {n} branch{} whose upstream is gone from the remote; u recreates them", if n == 1 { "" } else { "es" }))
+            .help(HELP_PRUNE_GONE)
+            .destructive();
+        if names.is_empty() {
+            action.verdict = Verdict::blocked("no branches with a gone upstream — p fetches with --prune");
+        } else {
+            let list: Vec<String> = names
+                .iter()
+                .map(|n| if self.snap.merged.contains(*n) { n.to_string() } else { format!("{n}  (unmerged)") })
+                .collect();
+            action.confirm = Some(format!("Delete these branches whose upstream is gone?\n  {}", list.join("\n  ")));
+        }
+        action
+    }
+
     // ---- worktrees ------------------------------------------------------------------
 
     pub fn worktree_actions(&self, wt: &Worktree) -> Vec<Action> {
@@ -550,6 +581,66 @@ impl<'a> ActionFactory<'a> {
         action
     }
 
+    /// `S` on the dashboard: asks for a message, then stages everything, commits and pushes.
+    pub fn commit_push(&self) -> Action {
+        let st = &self.snap.status;
+        let n = st.changes.iter().map(|c| &c.path).collect::<std::collections::HashSet<_>>().len();
+        let mut action = Action::new(
+            KeyBinding::ch('S'),
+            "commit & push",
+            Plan::internal(InternalOp::Prompt(PromptKind::Commit { then_switch: None, push: true })),
+        )
+        .explain(format!("stages {n} changed file{}, commits and pushes (asks for a message)", if n == 1 { "" } else { "s" }))
+        .help(HELP_COMMIT_PUSH);
+        action.verdict = if n == 0 {
+            Verdict::blocked("nothing to commit — the working tree is clean")
+        } else if st.branch.is_none() {
+            Verdict::blocked("HEAD is detached — switch to a branch first")
+        } else if self.snap.remotes.is_empty() {
+            Verdict::blocked("no remote configured")
+        } else {
+            Verdict::Ok
+        };
+        action
+    }
+
+    /// What the commit & push prompt runs for `message`.
+    pub fn commit_and_push(&self, message: &str) -> Action {
+        let st = &self.snap.status;
+        let remote = self.snap.remote();
+        let branch = st.branch.as_deref().unwrap_or("HEAD");
+        let plan = Plan::git(&["add", "-A"]).and(&["commit", "-m", message]);
+        let (plan, target) = match &st.upstream {
+            Some(u) => (plan.and(&["push"]), u.clone()),
+            None => (plan.and(&["push", "-u", remote, branch]), format!("{remote}/{branch} (sets it as upstream)")),
+        };
+        Action::new(KeyBinding::ch('S'), "commit & push", plan)
+            .explain(format!("stages everything, commits and pushes to {target}"))
+            .help(HELP_COMMIT_PUSH)
+    }
+
+    /// The untrack dialog's `ctrl-s`: `git rm --cached` the checked paths (folders end in `/`).
+    pub fn untrack(&self, paths: &[String], files: usize) -> Action {
+        let mut args = vec!["rm", "--cached", "-r", "--quiet", "--"];
+        args.extend(paths.iter().map(|p| p.trim_end_matches('/')));
+        let s = if files == 1 { "" } else { "s" };
+        let mut action = Action::new(KeyBinding::ch('U'), "untrack", Plan::git(&args))
+            .explain(format!("stops tracking {files} file{s}; they stay on disk as untracked files — add them to .gitignore to keep them out"))
+            .help(HELP_UNTRACK);
+        if paths.is_empty() {
+            action.verdict = Verdict::blocked("nothing checked — space checks a file or folder");
+        } else {
+            let list: Vec<&str> = paths.iter().take(12).map(String::as_str).collect();
+            let more = paths.len() - list.len();
+            let tail = if more > 0 { format!("\n  … and {more} more") } else { String::new() };
+            action.confirm = Some(format!(
+                "Untrack {files} file{s}? They stay on disk; the next commit removes them from the repository.\n  {}{tail}",
+                list.join("\n  ")
+            ));
+        }
+        action
+    }
+
     pub fn stage_all(&self) -> Action {
         Action::new(KeyBinding::ch('A'), "stage all", Plan::git(&["add", "-A"]))
             .explain("stages every change, including untracked files")
@@ -712,31 +803,36 @@ impl<'a> ActionFactory<'a> {
 
     // ---- remote ---------------------------------------------------------------------
 
-    pub fn fetch(&self) -> Action {
+    /// `p`: pull when the branch tracks something, otherwise just fetch.
+    pub fn pull(&self) -> Action {
+        let st = &self.snap.status;
         let remote = self.snap.remote().to_string();
-        let mut action = Action::new(KeyBinding::ch('f'), "fetch", Plan::git(&["fetch", "--prune", &remote]))
-            .explain(format!("downloads new commits from {remote}; never touches your branches or files"))
-            .help(HELP_FETCH);
+        let mut action = match (&st.branch, &st.upstream) {
+            (Some(_), Some(u)) => {
+                let mut a = Action::new(KeyBinding::ch('p'), "pull", Plan::git(&["pull", "--ff-only", "--prune"]))
+                    .explain(format!("fetches and fast-forwards to {u}; refuses to create merges behind your back"))
+                    .help(HELP_PULL);
+                if st.ahead > 0 && st.behind > 0 {
+                    a.verdict = Verdict::Warn(format!(
+                        "diverged: {} local and {} upstream commits — --ff-only will refuse",
+                        st.ahead, st.behind
+                    ));
+                }
+                a
+            }
+            (b, _) => {
+                let why = match b {
+                    None => "HEAD is detached".to_string(),
+                    Some(b) => format!("{b} has no upstream"),
+                };
+                Action::new(KeyBinding::ch('p'), "fetch", Plan::git(&["fetch", "--prune", &remote]))
+                    .explain(format!("{why}, so this only fetches from {remote}; your branches and files stay as they are"))
+                    .help(HELP_PULL)
+            }
+        };
         if self.snap.remotes.is_empty() {
             action.verdict = Verdict::blocked("no remote configured");
         }
-        action
-    }
-
-    pub fn pull(&self) -> Action {
-        let st = &self.snap.status;
-        let mut action = Action::new(KeyBinding::ch('p'), "pull", Plan::git(&["pull", "--ff-only"]))
-            .explain("fetches and fast-forwards to the upstream; refuses to create merges behind your back")
-            .help(HELP_PULL);
-        action.verdict = match (&st.branch, &st.upstream) {
-            (None, _) => Verdict::blocked("HEAD is detached — nothing to pull into"),
-            (Some(b), None) => Verdict::blocked(format!("{b} has no upstream — set one with u on the Branches screen")),
-            _ if st.ahead > 0 && st.behind > 0 => Verdict::Warn(format!(
-                "diverged: {} local and {} upstream commits — --ff-only will refuse",
-                st.ahead, st.behind
-            )),
-            _ => Verdict::Ok,
-        };
         action
     }
 
@@ -767,5 +863,66 @@ impl<'a> ActionFactory<'a> {
             action.verdict = Verdict::Warn("nothing to push — already up to date".into());
         }
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn branch(name: &str, track: &str) -> Branch {
+        let up = if track.is_empty() { String::new() } else { format!("origin/{name}") };
+        let raw = format!("refs/heads/{name}\0{name}\0abc\0{up}\0{track}\0100\0 \0\0\0subj\n");
+        Branch::parse_for_each_ref(raw.as_bytes()).remove(0)
+    }
+
+    fn snap() -> Snapshot {
+        let mut head = branch("main", "");
+        head.is_head = true;
+        let mut snap = Snapshot {
+            branches: vec![head, branch("gone-a", "[gone]"), branch("gone-wt", "[gone]"), branch("kept", "[ahead 1]"), branch("gone-b", "[gone]")],
+            main: Some("main".into()),
+            remotes: vec!["origin".into()],
+            worktrees: vec![Worktree { branch: Some("gone-wt".into()), ..Default::default() }],
+            ..Default::default()
+        };
+        snap.merged.insert("gone-a".into());
+        snap.status.branch = Some("main".into());
+        snap
+    }
+
+    #[test]
+    fn prune_gone_skips_head_main_and_worktrees() {
+        let snap = snap();
+        let pre = HashMap::new();
+        let a = ActionFactory::new(&snap, &pre).prune_gone();
+        assert_eq!(a.plan.display(Path::new(".")), "git branch -D gone-a gone-b");
+        assert!(a.destructive && !a.verdict.is_blocked());
+        let confirm = a.confirm.unwrap();
+        assert!(confirm.contains("gone-b  (unmerged)") && !confirm.contains("gone-a  (unmerged)"));
+    }
+
+    #[test]
+    fn commit_and_push_stages_commits_and_pushes() {
+        let mut snap = snap();
+        let pre = HashMap::new();
+        let a = ActionFactory::new(&snap, &pre).commit_and_push("msg");
+        assert_eq!(a.plan.steps.len(), 3);
+        assert!(a.plan.display(Path::new(".")).ends_with("git push -u origin main"));
+        snap.status.upstream = Some("origin/main".into());
+        let a = ActionFactory::new(&snap, &pre).commit_and_push("msg");
+        assert!(a.plan.display(Path::new(".")).starts_with("git add -A && git commit -m msg && git push"));
+        // a clean tree has nothing to commit
+        assert!(ActionFactory::new(&snap, &pre).commit_push().verdict.is_blocked());
+    }
+
+    #[test]
+    fn untrack_collapses_into_one_command() {
+        let snap = snap();
+        let pre = HashMap::new();
+        let a = ActionFactory::new(&snap, &pre).untrack(&["target/".into(), "notes.txt".into()], 7);
+        assert_eq!(a.plan.display(Path::new(".")), "git rm --cached -r --quiet -- target notes.txt");
+        assert!(a.confirm.unwrap().starts_with("Untrack 7 files?"));
+        assert!(ActionFactory::new(&snap, &pre).untrack(&[], 0).verdict.is_blocked());
     }
 }

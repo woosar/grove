@@ -16,7 +16,7 @@ use super::{
     Action, ActionPopup, BranchesScreen, Cli, ConfirmModal, Ctx, DashboardScreen, Effect, ErrorDialog, GroveError, HelpModal,
     InternalOp, Job, JobResult, Journal, JournalEntry, JournalScreen, KeyBinding, LogScreen, Modal, Pager, Pipeline, PipelineEvent,
     PipelineRun, PipelinesScreen, Plan, PreflightInfo, PromptKind, PromptModal, QuickSwitcher, RepoPicker, RunOutcome, RunRequest,
-    ScreenId, Snapshot, Theme, Verdict, Worker, WorktreesScreen,
+    Palette, ScreenId, Snapshot, Theme, ThemesScreen, Verdict, Worker, WorktreesScreen,
 };
 use crate::helpers::{
     copy_to_clipboard, diff_file_name, home_tilde, norm_path, relative_to, same_path, short_oid, str_width, truecolor_supported, truncate,
@@ -68,6 +68,7 @@ pub struct App {
     worktrees: WorktreesScreen,
     journal_view: JournalScreen,
     pipelines_view: PipelinesScreen,
+    themes_view: ThemesScreen,
     pipelines: Vec<Pipeline>,
     /// Runs going on and recently finished, oldest first.
     pipeline_runs: Vec<PipelineRun>,
@@ -109,7 +110,7 @@ impl App {
         if let Ok(j) = journal.lock() {
             let _ = j.touch_repo(&snap.main_worktree);
         }
-        let theme = Theme::new(truecolor_supported(), cli.ascii);
+        let theme = App::saved_theme(&journal, cli.ascii);
         let mut app = App {
             theme,
             worker: Worker::start(journal.clone()),
@@ -124,6 +125,7 @@ impl App {
             worktrees: WorktreesScreen::default(),
             journal_view: JournalScreen::default(),
             pipelines_view: PipelinesScreen::default(),
+            themes_view: ThemesScreen::default(),
             pipelines: Vec::new(),
             pipeline_runs: Vec::new(),
             next_run_id: 0,
@@ -150,6 +152,13 @@ impl App {
         Ok(app)
     }
 
+    /// The color scheme picked on the Themes screen, else grove's own.
+    fn saved_theme(journal: &Mutex<Journal>, ascii: bool) -> Theme {
+        let id = journal.lock().ok().and_then(|j| j.setting("theme"));
+        let palette = id.as_deref().and_then(Palette::by_id).unwrap_or(&Palette::DEFAULT);
+        Theme::from_palette(palette, truecolor_supported(), ascii)
+    }
+
     /// Opens the repository given on the command line, or else lets the user pick a
     /// saved one; runs until quit, going back to the picker on `O`, and restores the
     /// terminal. Grove never changes the shell's directory: git runs in the picked one.
@@ -161,7 +170,7 @@ impl App {
             Some(p) => Some(App::new(&cli, p, journal.clone())?),
             None => None,
         };
-        let theme = Theme::new(truecolor_supported(), cli.ascii);
+        let theme = App::saved_theme(&journal, cli.ascii);
         let mut terminal = ratatui::try_init()?;
         let _ = execute!(std::io::stdout(), EnableFocusChange);
         let mut error = None;
@@ -518,6 +527,7 @@ impl App {
                 ScreenId::Worktrees => self.worktrees.handle_key(&key, &ctx),
                 ScreenId::Journal => self.journal_view.handle_key(&key),
                 ScreenId::Pipelines => self.pipelines_view.handle_key(&key, &ctx),
+                ScreenId::Themes => self.themes_view.handle_key(&key, &ctx),
             }
         };
         if let Some(e) = effect {
@@ -547,7 +557,7 @@ impl App {
         }
         let f = ctx!(self).actions();
         match c {
-            '1'..='6' => {
+            '1'..='7' => {
                 self.screen = ScreenId::ALL[(c as u8 - b'1') as usize];
                 self.message = None;
             }
@@ -555,7 +565,6 @@ impl App {
                 let m = Modal::Switcher(QuickSwitcher::new(&ctx!(self)));
                 self.modals.push(m);
             }
-            'f' => self.request_run(f.fetch(), "f".into(), None),
             'p' => self.request_run(f.pull(), "p".into(), None),
             'P' => self.request_run(f.push(), "P".into(), None),
             ':' => self.modals.push(Modal::Prompt(PromptModal::new(PromptKind::Raw, ""))),
@@ -594,12 +603,12 @@ impl App {
     fn keymap(&self) -> String {
         let mut out = String::from("Global\n");
         for (k, v) in [
-            ("1–6", "screens"),
+            ("1–7", "screens (7: themes)"),
             ("tab / shift-tab", "cycle panes"),
             ("j/k, arrows", "move"),
             ("space", "actions for the selected item"),
             ("b", "quick switch (fuzzy)"),
-            ("f / p / P", "fetch / pull / push"),
+            ("p / P", "pull (fetch without upstream) / push"),
             (":", "raw git prompt (journaled)"),
             ("!", "run a shell command in the worktree root"),
             ("?", "explain the highlighted action"),
@@ -698,7 +707,7 @@ impl App {
                 }
             }
             InternalOp::CommitDialog { then_switch } => {
-                self.modals.push(Modal::Prompt(PromptModal::new(PromptKind::Commit { then_switch }, "")));
+                self.modals.push(Modal::Prompt(PromptModal::new(PromptKind::Commit { then_switch, push: false }, "")));
             }
             InternalOp::Copy(text) => {
                 copy_to_clipboard(&text);
@@ -765,6 +774,21 @@ impl App {
             InternalOp::DeletePipeline(p) => {
                 self.store_pipeline(|j, _| j.delete_pipeline(p.id));
             }
+            InternalOp::SetTheme(id) => match Palette::by_id(&id) {
+                Some(p) => {
+                    self.theme = self.theme.with_palette(p);
+                    let saved = self.journal.lock().map_err(|e| e.to_string()).and_then(|j| j.set_setting("theme", &id).map_err(|e| e.to_string()));
+                    let color = self.theme.ok;
+                    match saved {
+                        Ok(()) => self.message(format!("theme: {id}"), color),
+                        Err(e) => self.message(format!("theme: {id} (not saved: {e})"), color),
+                    }
+                }
+                None => {
+                    let color = self.theme.err;
+                    self.message(format!("no theme named {id}"), color);
+                }
+            },
             InternalOp::WriteDiff { from, to } => {
                 let cwd = self.snap.workdir.clone();
                 let path = cwd.join(diff_file_name(&from, &to));
@@ -848,6 +872,7 @@ impl App {
             ScreenId::Worktrees => self.worktrees.preview(&ctx),
             ScreenId::Journal => self.journal_view.preview(&ctx),
             ScreenId::Pipelines => self.pipelines_view.preview(&ctx),
+            ScreenId::Themes => None,
         }
     }
 
@@ -859,6 +884,7 @@ impl App {
             ScreenId::Worktrees => self.worktrees.hints(),
             ScreenId::Journal => self.journal_view.hints(),
             ScreenId::Pipelines => self.pipelines_view.hints(),
+            ScreenId::Themes => self.themes_view.hints(),
         }
     }
 
@@ -877,6 +903,7 @@ impl App {
                 ScreenId::Worktrees => self.worktrees.draw(f, body, &ctx),
                 ScreenId::Journal => self.journal_view.draw(f, body, &ctx),
                 ScreenId::Pipelines => self.pipelines_view.draw(f, body, &ctx),
+                ScreenId::Themes => self.themes_view.draw(f, body, &ctx),
             }
         }
         let screen_area = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(3));
@@ -941,7 +968,7 @@ impl App {
             left.push(Span::styled(format!("{} {what}", g.cross), t.s(t.err)));
         }
         let left_w: usize = left.iter().map(|s| s.width()).sum();
-        let full = (area.width as usize) >= left_w + 78;
+        let full = (area.width as usize) >= left_w + 88;
         let mut right = Vec::new();
         for s in ScreenId::ALL {
             let label = if full || s == self.screen { format!(" {} {} ", s.number(), s.title()) } else { format!(" {} ", s.number()) };

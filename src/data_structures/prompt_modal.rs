@@ -6,18 +6,25 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
-use super::{Action, Ctx, Effect, InternalOp, KeyBinding, Pipeline, Plan, PromptKind, TextInput};
-use crate::helpers::{cd_target, centered, home_tilde, lexical_join, next_dir, relative_to, split_shell_words, truncate, wrap_text};
+use super::{Action, ChangeArea, Ctx, Effect, FileChange, InternalOp, KeyBinding, Pipeline, Plan, PromptKind, TextInput};
+use crate::helpers::{
+    cd_target, centered, home_tilde, lexical_join, next_dir, relative_to, split_shell_words, suggest_commit_message, truncate,
+    wrap_text,
+};
 
 /// One-line input whose result becomes a git command (shown live) or a filter.
 pub struct PromptModal {
     pub kind: PromptKind,
     pub input: TextInput,
+    /// Commit prompt: which recent subject ↑/↓ put into the input (0 = newest), and
+    /// what was typed before browsing started, restored when ↓ goes past the newest.
+    recalled: Option<usize>,
+    draft: String,
 }
 
 impl PromptModal {
     pub fn new(kind: PromptKind, prefill: impl Into<String>) -> Self {
-        PromptModal { kind, input: TextInput::new(prefill) }
+        PromptModal { kind, input: TextInput::new(prefill), recalled: None, draft: String::new() }
     }
 
     /// The action the current input would run; `Ok(None)` for prompts that only
@@ -38,7 +45,11 @@ impl PromptModal {
                 Action::new(KeyBinding::ch(':'), "raw git", Plan::git(&words).with_output())
                     .explain("runs exactly this; output is shown afterwards")
             }
-            PromptKind::Commit { then_switch } => {
+            PromptKind::Commit { push: true, .. } => {
+                need("a commit message")?;
+                ctx.actions().commit_and_push(v)
+            }
+            PromptKind::Commit { then_switch, .. } => {
                 need("a commit message")?;
                 let mut plan = Plan::git(&["commit", "-m", v]);
                 let mut explain = "records the staged changes as a new commit".to_string();
@@ -159,12 +170,79 @@ impl PromptModal {
         }
     }
 
+    /// The commit prompt's suggestion, built from what is staged right now, or from
+    /// every change when the prompt stages everything itself.
+    fn suggestion(&self, ctx: &Ctx) -> Option<String> {
+        match self.kind {
+            PromptKind::Commit { push: true, .. } => {
+                let mut all: Vec<&FileChange> = Vec::new();
+                for c in &ctx.snap.status.changes {
+                    if !all.iter().any(|a| a.path == c.path) {
+                        all.push(c);
+                    }
+                }
+                suggest_commit_message(&all)
+            }
+            PromptKind::Commit { .. } => suggest_commit_message(&ctx.snap.status.in_area(ChangeArea::Staged).collect::<Vec<_>>()),
+            _ => None,
+        }
+    }
+
+    /// Distinct subjects of recent non-merge commits, newest first.
+    fn recent_subjects<'c>(ctx: &'c Ctx) -> Vec<&'c str> {
+        let mut out: Vec<&str> = Vec::new();
+        for c in ctx.snap.recent.iter().filter(|c| c.parents.len() <= 1) {
+            if !c.subject.is_empty() && !out.contains(&c.subject.as_str()) {
+                out.push(&c.subject);
+            }
+        }
+        out
+    }
+
+    /// ↑ (`older`) / ↓ through recent commit subjects in the commit prompt.
+    fn recall(&mut self, ctx: &Ctx, older: bool) {
+        let subjects = Self::recent_subjects(ctx);
+        let next = match (self.recalled, older) {
+            (None, true) if !subjects.is_empty() => Some(0),
+            (None, _) => return,
+            (Some(i), true) => Some((i + 1).min(subjects.len() - 1)),
+            (Some(0), false) => None,
+            (Some(i), false) => Some(i - 1),
+        };
+        if self.recalled.is_none() {
+            self.draft = self.input.value.clone();
+        }
+        self.recalled = next;
+        match next {
+            Some(i) => self.input.set(subjects[i]),
+            None => self.input.set(std::mem::take(&mut self.draft)),
+        }
+    }
+
     pub fn handle_key(&mut self, key: &KeyEvent, ctx: &Ctx) -> Option<Effect> {
+        let commit = matches!(self.kind, PromptKind::Commit { .. });
         match key.code {
             KeyCode::Esc => Some(Effect::Close),
             KeyCode::Enter => self.submit(ctx),
+            KeyCode::Tab if commit => {
+                if let Some(s) = self.suggestion(ctx) {
+                    self.input.set(s);
+                    self.recalled = None;
+                }
+                None
+            }
+            KeyCode::Up if commit => {
+                self.recall(ctx, true);
+                None
+            }
+            KeyCode::Down if commit => {
+                self.recall(ctx, false);
+                None
+            }
             _ => {
-                self.input.handle(key);
+                if self.input.handle(key) {
+                    self.recalled = None;
+                }
                 None
             }
         }
@@ -193,7 +271,18 @@ impl PromptModal {
             Err(e) => lines.push(Line::from(Span::styled(e, t.dimmed()))),
         }
         lines.push(Line::raw(""));
-        lines.push(Line::from(vec![t.key(t.g.enter), Span::styled(" ok   ", t.text()), t.key_dim("esc"), Span::styled(" cancel", t.text())]));
+        let mut keys = vec![t.key(t.g.enter), Span::styled(" ok   ", t.text())];
+        if let Some(s) = self.suggestion(ctx) {
+            keys.push(t.key("tab"));
+            keys.push(Span::styled(format!(" {}   ", truncate(&s, inner_w.saturating_sub(40).max(12))), t.text()));
+        }
+        if matches!(self.kind, PromptKind::Commit { .. }) && !Self::recent_subjects(ctx).is_empty() {
+            keys.push(t.key(format!("{}{}", t.g.up, t.g.down)));
+            keys.push(Span::styled(" recent   ", t.text()));
+        }
+        keys.push(t.key_dim("esc"));
+        keys.push(Span::styled(" cancel", t.text()));
+        lines.push(Line::from(keys));
         let rect = centered(area, w, lines.len() as u16 + 2);
         f.render_widget(Clear, rect);
         let block = t.modal(Line::from(self.kind.title()).style(t.s(t.accent)), "", t.accent);

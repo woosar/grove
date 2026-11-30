@@ -7,7 +7,8 @@ use super::Pipeline;
 pub enum PromptKind {
     /// `:` — runs `git <input>`.
     Raw,
-    Commit { then_switch: Option<String> },
+    /// `push`: stage everything first and push afterwards (the dashboard's S).
+    Commit { then_switch: Option<String>, push: bool },
     NewBranch,
     RenameBranch(String),
     SetUpstream(String),
@@ -30,6 +31,7 @@ impl PromptKind {
     pub fn title(&self) -> &'static str {
         match self {
             PromptKind::Raw => "Raw git",
+            PromptKind::Commit { push: true, .. } => "Commit & push",
             PromptKind::Commit { .. } => "Commit message",
             PromptKind::NewBranch => "New branch",
             PromptKind::RenameBranch(_) => "Rename branch",

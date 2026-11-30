@@ -4,7 +4,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::{Action, ActionPopup, Branch, ChangeArea, Ctx, Effect, FileChange, InternalOp, KeyBinding, Modal, QuickSwitcher, ScreenId, Snapshot, Theme};
+use super::{Action, ActionPopup, Branch, ChangeArea, Ctx, Effect, FileChange, InternalOp, KeyBinding, Modal, QuickSwitcher, ScreenId, Snapshot, Theme, UntrackModal};
 use crate::helpers::{fmt_duration_ms, keep_visible, local_hms, nav, pad, pad_left, relative_age, str_width, truncate};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,9 +126,10 @@ impl DashboardScreen {
             ("j/k", "move"),
             ("space", "actions"),
             ("b", "quick switch"),
-            ("f", "fetch"),
             ("p", "pull"),
             ("P", "push"),
+            ("S", "commit+push"),
+            ("U", "untrack"),
             (":", "raw git"),
             ("?", "help"),
             ("q", "quit"),
@@ -156,6 +157,11 @@ impl DashboardScreen {
         if let Some(s) = nav(key, self.sel(self.focus, ctx), self.len(self.focus, ctx)) {
             self.sel[i] = s;
             return Some(Effect::Nothing);
+        }
+        match key.code {
+            KeyCode::Char('S') => return Some(Effect::run(ctx.actions().commit_push(), "S")),
+            KeyCode::Char('U') => return Some(UntrackModal::open(ctx)),
+            _ => {}
         }
         if self.focus == Pane::Journal {
             return matches!(key.code, KeyCode::Enter).then_some(Effect::Internal(InternalOp::GoTo(ScreenId::Journal)));

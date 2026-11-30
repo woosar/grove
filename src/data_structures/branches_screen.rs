@@ -7,12 +7,58 @@ use ratatui::widgets::Paragraph;
 use super::{Action, ActionPopup, Branch, Ctx, Effect, KeyBinding, Modal, QuickSwitcher, Snapshot};
 use crate::helpers::{keep_visible, nav, pad, pad_left, relative_age, relative_age_long};
 
+/// What the branch table is ordered by; `o` cycles through these.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SortKey {
+    #[default]
+    Recent,
+    Name,
+    Author,
+    Upstream,
+}
+
+impl SortKey {
+    fn next(self) -> Self {
+        match self {
+            SortKey::Recent => SortKey::Name,
+            SortKey::Name => SortKey::Author,
+            SortKey::Author => SortKey::Upstream,
+            SortKey::Upstream => SortKey::Recent,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            SortKey::Recent => "recent",
+            SortKey::Name => "name",
+            SortKey::Author => "author",
+            SortKey::Upstream => "upstream",
+        }
+    }
+
+    fn sort(self, rows: &mut [&Branch], reverse: bool) {
+        match self {
+            SortKey::Recent => rows.sort_by_key(|b| std::cmp::Reverse(b.time)),
+            SortKey::Name => rows.sort_by(|a, b| a.name.cmp(&b.name)),
+            SortKey::Author => rows.sort_by(|a, b| a.author.to_lowercase().cmp(&b.author.to_lowercase()).then(b.time.cmp(&a.time))),
+            // branches without an upstream go last
+            SortKey::Upstream => rows.sort_by(|a, b| {
+                (a.upstream.is_none(), &a.upstream, &a.name).cmp(&(b.upstream.is_none(), &b.upstream, &b.name))
+            }),
+        }
+        if reverse {
+            rows.reverse();
+        }
+    }
+}
+
 /// Screen 3: every branch with upstream, ahead/behind, last commit and worktree.
 #[derive(Default)]
 pub struct BranchesScreen {
     sel: usize,
     offset: usize,
-    by_name: bool,
+    sort: SortKey,
+    reverse: bool,
     anchor: Option<Rect>,
 }
 
@@ -21,10 +67,8 @@ impl BranchesScreen {
     fn rows<'a>(&self, snap: &'a Snapshot) -> (Vec<&'a Branch>, usize) {
         let mut locals: Vec<&Branch> = snap.local_branches().collect();
         let mut remotes: Vec<&Branch> = snap.remote_only().collect();
-        if self.by_name {
-            locals.sort_by(|a, b| a.name.cmp(&b.name));
-            remotes.sort_by(|a, b| a.name.cmp(&b.name));
-        }
+        self.sort.sort(&mut locals, self.reverse);
+        self.sort.sort(&mut remotes, self.reverse);
         let n = locals.len();
         locals.extend(remotes);
         (locals, n)
@@ -60,7 +104,9 @@ impl BranchesScreen {
             ("d", "delete"),
             ("u", "set upstream"),
             ("D", "prune merged"),
+            ("X", "prune gone"),
             ("o", "sort"),
+            ("v", "reverse"),
             ("?", "explain"),
         ]
     }
@@ -77,9 +123,14 @@ impl BranchesScreen {
             KeyCode::Char('-') => return Some(Effect::run(f.previous_branch(), "-")),
             KeyCode::Char('n') => return Some(Effect::run(f.new_branch(), "n")),
             KeyCode::Char('D') => return Some(Effect::run(f.prune_merged(), "D")),
+            KeyCode::Char('X') => return Some(Effect::run(f.prune_gone(), "X")),
             KeyCode::Char('/') => return Some(Effect::open(Modal::Switcher(QuickSwitcher::new(ctx)))),
             KeyCode::Char('o') => {
-                self.by_name = !self.by_name;
+                self.sort = self.sort.next();
+                return Some(Effect::Nothing);
+            }
+            KeyCode::Char('v') => {
+                self.reverse = !self.reverse;
                 return Some(Effect::Nothing);
             }
             _ => {}
@@ -111,24 +162,26 @@ impl BranchesScreen {
         let (rows, n_local) = self.rows(snap);
         self.sel = self.sel.min(rows.len().saturating_sub(1));
         let title = format!("Branches {} local {} {} remote {}", g.sep, n_local, g.sep, snap.branches.iter().filter(|b| b.remote).count());
-        let sort = format!("sort: {} {}", if self.by_name { "name" } else { "recent" }, g.tri_down);
+        let sort = format!("sort: {} {}", self.sort.label(), if self.reverse { g.tri_up } else { g.tri_down });
         let block = t.pane(title, &sort, true);
         let inner = block.inner(area);
         f.render_widget(block, area);
         let w = inner.width as usize;
 
-        // column widths: marker, name, upstream, ↑↓, subject (flex), age, worktree
+        // column widths: marker, name, upstream, ↑↓, author, subject (flex), age, worktree
         let name_w = (w / 5).clamp(14, 34);
         let up_w = (w / 6).clamp(10, 28);
         let ab_w = 9;
+        let author_w = if w > 90 || self.sort == SortKey::Author { 16 } else { 0 };
         let age_w = 6;
         let wt_w = if w > 110 { (w / 6).min(30) } else { 0 };
-        let subj_w = w.saturating_sub(2 + name_w + up_w + ab_w + age_w + wt_w + 2);
+        let subj_w = w.saturating_sub(2 + name_w + up_w + ab_w + author_w + age_w + wt_w + 2);
         let header = Line::from(vec![
             Span::raw("  "),
             Span::styled(pad("name", name_w), t.dimmed()),
             Span::styled(pad("upstream", up_w), t.dimmed()),
             Span::styled(pad(&format!("{}{}", g.up, g.down), ab_w), t.dimmed()),
+            Span::styled(pad("author", author_w), t.dimmed()),
             Span::styled(pad("last commit", subj_w), t.dimmed()),
             Span::styled(pad_left("age", age_w), t.dimmed()),
             Span::styled(format!("  {}", pad("worktree", wt_w)), t.dimmed()),
@@ -168,6 +221,7 @@ impl BranchesScreen {
                     Span::styled(pad(&b.name, name_w), t.s(name_color)),
                     Span::styled(pad(&upstream, up_w), t.s(up_color)),
                     Span::styled(pad(&ab, ab_w), t.s(ab_color)),
+                    Span::styled(pad(&b.author, author_w), t.dimmed()),
                     Span::styled(pad(&b.subject, subj_w), if b.remote { t.dimmed() } else { t.text() }),
                     Span::styled(pad_left(&relative_age(b.time), age_w), t.dimmed()),
                     Span::styled(format!("  {}", pad(&wt, wt_w)), t.s(t.tag)),
@@ -194,5 +248,36 @@ impl BranchesScreen {
             }
         }
         f.render_widget(Paragraph::new(lines), inner);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn branch(name: &str, upstream: Option<&str>, time: i64, author: &str) -> Branch {
+        let raw = format!("refs/heads/{name}\0{name}\0abc\0{}\0\0{time}\0 \0\0\0subj\0{author}\n", upstream.unwrap_or(""));
+        Branch::parse_for_each_ref(raw.as_bytes()).remove(0)
+    }
+
+    fn order(key: SortKey, reverse: bool, all: &[Branch]) -> Vec<String> {
+        let mut rows: Vec<&Branch> = all.iter().collect();
+        key.sort(&mut rows, reverse);
+        rows.iter().map(|b| b.name.clone()).collect()
+    }
+
+    #[test]
+    fn sorts_by_each_key_and_reverses() {
+        let all = [
+            branch("b", Some("origin/z"), 300, "carol"),
+            branch("a", None, 100, "Bob"),
+            branch("c", Some("origin/c"), 200, "alice"),
+        ];
+        assert_eq!(order(SortKey::Recent, false, &all), ["b", "c", "a"]);
+        assert_eq!(order(SortKey::Name, false, &all), ["a", "b", "c"]);
+        assert_eq!(order(SortKey::Author, false, &all), ["c", "a", "b"]);
+        assert_eq!(order(SortKey::Upstream, false, &all), ["c", "b", "a"]);
+        assert_eq!(order(SortKey::Name, true, &all), ["c", "b", "a"]);
+        assert_eq!(SortKey::Upstream.next(), SortKey::Recent);
     }
 }

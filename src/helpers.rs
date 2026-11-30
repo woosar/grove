@@ -11,6 +11,8 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::data_structures::FileChange;
+
 /// Splits NUL-separated git output into fields, dropping a trailing empty field.
 pub fn split_nul(bytes: &[u8]) -> Vec<&[u8]> {
     let mut fields: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
@@ -632,9 +634,79 @@ pub fn step(sel: usize, delta: isize, len: usize) -> usize {
     (sel as isize + delta).clamp(0, len as isize - 1) as usize
 }
 
+/// A commit subject describing the staged changes, e.g. `Add journal.rs`,
+/// `Update app.rs and theme.rs` or `Update 5 files in src/data_structures`.
+/// `None` when nothing is staged.
+pub fn suggest_commit_message(staged: &[&FileChange]) -> Option<String> {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned());
+    let first = staged.first()?;
+    if let [only] = staged
+        && let Some(orig) = &only.orig_path
+    {
+        let verb = if orig.parent() == only.path.parent() { "Rename" } else { "Move" };
+        return Some(format!("{verb} {} to {}", name(orig), name(&only.path)));
+    }
+    let verb = if staged.iter().all(|c| c.code == 'A') {
+        "Add"
+    } else if staged.iter().all(|c| c.code == 'D') {
+        "Remove"
+    } else {
+        "Update"
+    };
+    let mut names: Vec<String> = staged.iter().map(|c| name(&c.path)).collect();
+    names.dedup();
+    let what = match names.as_slice() {
+        [one] => one.clone(),
+        [init @ .., last] if names.len() <= 3 => format!("{} and {last}", init.join(", ")),
+        _ => {
+            let mut dir = first.path.parent().unwrap_or(Path::new("")).to_path_buf();
+            for c in &staged[1..] {
+                while !c.path.starts_with(&dir) {
+                    if !dir.pop() {
+                        break;
+                    }
+                }
+            }
+            let dir = dir.to_string_lossy().replace('\\', "/");
+            if dir.is_empty() { format!("{} files", staged.len()) } else { format!("{} files in {dir}", staged.len()) }
+        }
+    };
+    Some(format!("{verb} {what}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn staged(code: char, path: &str, orig: Option<&str>) -> FileChange {
+        FileChange {
+            area: crate::data_structures::ChangeArea::Staged,
+            code,
+            path: PathBuf::from(path),
+            orig_path: orig.map(PathBuf::from),
+            added: None,
+            removed: None,
+        }
+    }
+
+    #[test]
+    fn suggests_commit_messages_from_staged_files() {
+        let suggest = |cs: &[FileChange]| suggest_commit_message(&cs.iter().collect::<Vec<_>>());
+        assert_eq!(suggest(&[]), None);
+        assert_eq!(suggest(&[staged('M', "src/app.rs", None)]).unwrap(), "Update app.rs");
+        assert_eq!(suggest(&[staged('A', "src/a.rs", None), staged('A', "b.rs", None)]).unwrap(), "Add a.rs and b.rs");
+        assert_eq!(
+            suggest(&[staged('D', "a.rs", None), staged('D', "b.rs", None), staged('D', "c.rs", None)]).unwrap(),
+            "Remove a.rs, b.rs and c.rs"
+        );
+        assert_eq!(suggest(&[staged('R', "src/new.rs", Some("src/old.rs"))]).unwrap(), "Rename old.rs to new.rs");
+        assert_eq!(suggest(&[staged('R', "lib/old.rs", Some("src/old.rs"))]).unwrap(), "Move old.rs to old.rs");
+        let many: Vec<FileChange> =
+            ["src/ds/a.rs", "src/ds/b.rs", "src/ds/c/d.rs", "src/helpers.rs"].iter().map(|p| staged('M', p, None)).collect();
+        assert_eq!(suggest(&many).unwrap(), "Update 4 files in src");
+        let spread: Vec<FileChange> = ["a.rs", "src/b.rs", "c.rs", "d.rs"].iter().map(|p| staged('A', p, None)).collect();
+        assert_eq!(suggest(&spread).unwrap(), "Add 4 files");
+    }
 
     #[test]
     fn quoting_round_trips_through_word_splitting() {

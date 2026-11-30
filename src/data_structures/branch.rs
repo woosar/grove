@@ -20,10 +20,12 @@ pub struct Branch {
     pub is_head: bool,
     pub worktree: Option<PathBuf>,
     pub subject: String,
+    /// Author of the tip commit.
+    pub author: String,
 }
 
 impl Branch {
-    const FIELDS: &'static str = "%(refname)%00%(refname:short)%00%(objectname)%00%(upstream:short)%00%(upstream:track)%00%(committerdate:unix)%00%(HEAD)%00%(worktreepath)%00%(ahead-behind:MAIN)%00%(subject)";
+    const FIELDS: &'static str = "%(refname)%00%(refname:short)%00%(objectname)%00%(upstream:short)%00%(upstream:track)%00%(committerdate:unix)%00%(HEAD)%00%(worktreepath)%00%(ahead-behind:MAIN)%00%(subject)%00%(authorname)";
 
     /// The `--format` argument. `ahead-behind` needs git ≥ 2.41 and is left out when
     /// `main` is `None`.
@@ -72,6 +74,7 @@ impl Branch {
                 is_head: f[6] == b"*",
                 worktree: (!f[7].is_empty()).then(|| bytes_to_path(f[7])),
                 subject: lossy(f[9]),
+                author: f.get(10).map(|a| lossy(a)).unwrap_or_default(),
             });
         }
         out
@@ -119,5 +122,12 @@ mod tests {
         let b = &Branch::parse_for_each_ref(raw)[0];
         assert!(b.upstream_gone);
         assert_eq!(b.vs_main, None);
+        assert_eq!(b.author, "");
+    }
+
+    #[test]
+    fn parses_author() {
+        let raw = b"refs/heads/x\x00x\x00abc\x00\x00\x00100\x00 \x00\x00\x00subj\x00Ada Lovelace\n";
+        assert_eq!(Branch::parse_for_each_ref(raw)[0].author, "Ada Lovelace");
     }
 }

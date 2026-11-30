@@ -31,6 +31,8 @@ pub enum InternalOp {
     DeletePipeline(Pipeline),
     /// Write `git diff from to` to a file in the worktree root.
     WriteDiff { from: String, to: String },
+    /// Switch to the color scheme with this id and remember it.
+    SetTheme(String),
 }
 
 impl InternalOp {
@@ -53,6 +55,7 @@ impl InternalOp {
             InternalOp::SavePipeline { pipeline, .. } => format!("save pipeline {}", pipeline.name),
             InternalOp::DeletePipeline(p) => format!("delete pipeline {}", p.name),
             InternalOp::WriteDiff { from, to } => format!("write git diff {} {} to {}", short(from), short(to), diff_file_name(from, to)),
+            InternalOp::SetTheme(id) => format!("use the {id} theme"),
         }
     }
 }

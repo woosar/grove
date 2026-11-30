@@ -45,11 +45,15 @@ impl JournalEntry {
         self.argv.iter().skip_while(|a| a.starts_with('-')).skip(1).map(String::as_str).collect()
     }
 
-    /// `(branch, oid)` recorded before a `git branch -d/-D`.
-    pub fn deleted_branch(&self) -> Option<(String, String)> {
-        let rest = self.note.as_deref()?.lines().find_map(|l| l.strip_prefix(Self::NOTE_DELETED))?;
-        let (name, oid) = rest.split_once(" at ")?;
-        Some((name.to_string(), oid.trim().to_string()))
+    /// Every `(branch, oid)` recorded before a `git branch -d/-D`.
+    pub fn deleted_branches(&self) -> Vec<(String, String)> {
+        self.note
+            .as_deref()
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.strip_prefix(Self::NOTE_DELETED)?.split_once(" at "))
+            .map(|(name, oid)| (name.to_string(), oid.trim().to_string()))
+            .collect()
     }
 
     /// How to undo this entry through the reflog, or why that's not applicable.
@@ -67,9 +71,14 @@ impl JournalEntry {
         if sub == "stash" && matches!(rest.first(), None | Some(&"push") | Some(&"save")) {
             return Ok((Plan::git(&["stash", "pop"]), "re-applies the stash entry this created, then drops it".into()));
         }
-        if let Some((name, oid)) = self.deleted_branch() {
-            let short = short_oid(&oid).to_string();
-            return Ok((Plan::git(&["branch", &name, &oid]), format!("recreates {name} at {short}")));
+        let deleted = self.deleted_branches();
+        if let [(name, oid)] = deleted.as_slice() {
+            return Ok((Plan::git(&["branch", name, oid]), format!("recreates {name} at {}", short_oid(oid))));
+        }
+        if !deleted.is_empty() {
+            let plan = deleted.iter().fold(Plan::default(), |p, (name, oid)| p.and(&["branch", name, oid]));
+            let names: Vec<&str> = deleted.iter().map(|(n, _)| n.as_str()).collect();
+            return Ok((plan, format!("recreates {} branches: {}", names.len(), names.join(", "))));
         }
         if matches!(sub, "switch" | "checkout") && !rest.iter().any(|a| *a == "--" || *a == "-p") {
             return match (&self.branch, &self.head_before) {
@@ -131,6 +140,11 @@ mod tests {
         let mut del = entry("branch -d old", "aaa", "aaa");
         del.note = Some("grove: deleted branch old at 0123456789".into());
         assert_eq!(undo_cmd(&del, None), "git branch old 0123456789");
+        let mut bulk = entry("branch -D a b", "aaa", "aaa");
+        bulk.note = Some("grove: deleted branch a at 111\ngrove: deleted branch b at 222".into());
+        let (plan, _) = bulk.undo(None).unwrap();
+        assert_eq!(plan.steps.len(), 2);
+        assert!(plan.display(std::path::Path::new(".")).contains("git branch b 222"));
         let mut failed = entry("rebase main", "aaa", "aaa");
         failed.exit_code = Some(1);
         assert_eq!(undo_cmd(&failed, None), "n/a — this entry changed nothing");

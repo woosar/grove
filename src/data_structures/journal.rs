@@ -45,6 +45,10 @@ CREATE INDEX entry_repo_time ON entry(repo_root, started_at DESC);",
   added_at    INTEGER NOT NULL,
   last_opened INTEGER
 );",
+    "CREATE TABLE setting (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);",
 ];
 
 const COLUMNS: &str = "id, started_at, duration_ms, repo_root, worktree, branch, via, argv, exit_code, stdout, stderr, head_before, head_after, reflog_before, mutating, parent_id, note";
@@ -289,6 +293,19 @@ impl Journal {
         Ok(())
     }
 
+    /// A remembered preference, e.g. `theme`.
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.conn.query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO setting (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     /// Forgets a saved repository; nothing on disk changes.
     pub fn forget_repo(&self, id: i64) -> Result<()> {
         self.conn.execute("DELETE FROM repo WHERE id = ?1", [id])?;
@@ -315,6 +332,15 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_round_trip() {
+        let j = Journal::open_in_memory().unwrap();
+        assert_eq!(j.setting("theme"), None);
+        j.set_setting("theme", "kanagawa").unwrap();
+        j.set_setting("theme", "github light").unwrap();
+        assert_eq!(j.setting("theme").as_deref(), Some("github light"));
+    }
 
     #[test]
     fn pipelines_belong_to_a_repo_and_keep_their_step_order() {
