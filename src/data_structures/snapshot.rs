@@ -25,6 +25,9 @@ pub struct Snapshot {
     pub remotes: Vec<String>,
     pub recent: Vec<Commit>,
     pub recent_graph: Vec<GraphRow>,
+    /// `git config user.name` / `user.email`, used to tell which branches are mine.
+    pub user_name: Option<String>,
+    pub user_email: Option<String>,
 }
 
 impl Snapshot {
@@ -57,6 +60,14 @@ impl Snapshot {
             .map(str::to_string)
             .collect();
         let main = Self::detect_main(wd, &remotes);
+        let config = |key: &str| {
+            GitOutput::read(wd, &["config", "--get", key])
+                .ok()
+                .map(|b| lossy(&b).trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let user_name = config("user.name");
+        let user_email = config("user.email");
 
         let refs = ["for-each-ref", "--sort=-committerdate", "", "refs/heads", "refs/remotes"];
         let mut branches = None;
@@ -126,6 +137,8 @@ impl Snapshot {
             remotes,
             recent,
             recent_graph,
+            user_name,
+            user_email,
         })
     }
 
@@ -172,6 +185,14 @@ impl Snapshot {
         self.branches
             .iter()
             .filter(|b| b.remote && !self.branches.iter().any(|l| !l.remote && l.name == b.local_name(&self.remotes)))
+    }
+
+    /// Whether the tip of `b` was authored by me: same email as `user.email`
+    /// (ignoring case), or else the same name as `user.name`.
+    pub fn is_mine(&self, b: &Branch) -> bool {
+        let email = self.user_email.as_deref().is_some_and(|e| !b.author_email.is_empty() && e.eq_ignore_ascii_case(&b.author_email));
+        let name = self.user_name.as_deref().is_some_and(|n| !b.author.is_empty() && n == b.author);
+        email || name
     }
 
     /// Another worktree that has `branch` checked out.

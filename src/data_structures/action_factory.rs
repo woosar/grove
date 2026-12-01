@@ -6,7 +6,7 @@ use super::{
     Action, Branch, ChangeArea, Commit, FileChange, InternalOp, KeyBinding, Pipeline, Plan, PreflightInfo, PromptKind,
     Snapshot, Step, Verdict, Worktree,
 };
-use crate::helpers::{relative_to, short_oid};
+use crate::helpers::{pad, relative_age, relative_to, short_oid, truncate};
 
 /// How far behind main a branch may be before switching to it warns.
 const FAR_BEHIND: usize = 20;
@@ -17,6 +17,7 @@ const HELP_WORKTREE_ADD: &str = "git worktree add <path> <branch>\n\nCreates a s
 const HELP_MERGE: &str = "git merge --no-ff --no-edit <branch>\n\nCreates a merge commit on the current branch that joins in <branch>'s history. --no-ff always makes the merge commit, even when a fast-forward would be possible, so the side branch stays visible in the graph.\n\nIf both sides changed the same lines, git stops with conflicts; grove shows which files and offers abort/continue.\n\nUndo: `git reset --keep <HEAD before>` (grove's u).";
 const HELP_REBASE: &str = "git rebase <branch>\n\nReplays the commits of your current branch that <branch> doesn't have on top of <branch>, one by one. The result is a linear history; your commits get new ids.\n\nStops at the first conflict. You can then resolve and continue, or abort to get back exactly where you were.\n\nDon't rebase commits others have already pulled.\n\nUndo: `git reset --keep <HEAD before>` (grove's u).";
 const HELP_DELETE: &str = "git branch -d <branch>\n\nDeletes the branch name. The commits stay in the repository until garbage-collected, but become hard to find.\n\n-d refuses when the branch has commits not merged into its upstream or HEAD; -D deletes anyway. A branch checked out in any worktree can't be deleted.\n\nUndo: grove records the branch's commit before deleting, so u recreates it with `git branch <name> <oid>`.";
+const HELP_PRUNE_REMOTE_MINE: &str = "git push <remote> --delete <branches…>\n\nDeletes, on the remote, every branch listed under \"Remote only\" whose tip commit you authored: the author email matches your user.email, or the author name matches your user.name. The main branch is never included. All of them go in one push per remote.\n\nThis changes the shared remote, so other people lose those branches too.\n\nUndo: grove's u can't bring them back. The confirmation lists each branch's commit; while it is still in your repository, `git push <remote> <commit>:refs/heads/<branch>` restores it.";
 const HELP_UPSTREAM: &str = "git branch --set-upstream-to=<remote>/<branch> <branch>\n\nTells git which remote branch this one tracks. Afterwards `git pull` and `git push` know where to go, and ahead/behind counts appear.";
 const HELP_RENAME: &str = "git branch -m <old> <new>\n\nRenames a local branch. Its upstream setting and reflog move along. The remote branch (if any) keeps its old name.";
 const HELP_TRACK: &str = "git switch --track <remote>/<branch>\n\nCreates a local branch with the same name that tracks the remote branch, and switches to it.";
@@ -384,6 +385,59 @@ impl<'a> ActionFactory<'a> {
                 .map(|n| if self.snap.merged.contains(*n) { n.to_string() } else { format!("{n}  (unmerged)") })
                 .collect();
             action.confirm = Some(format!("Delete these branches whose upstream is gone?\n  {}", list.join("\n  ")));
+        }
+        action
+    }
+
+    /// `K` on Branches: delete my remote branches that have no local branch, in one push
+    /// per remote.
+    pub fn prune_remote_mine(&self) -> Action {
+        let snap = self.snap;
+        let doomed: Vec<&Branch> = snap
+            .remote_only()
+            .filter(|b| snap.is_mine(b))
+            .filter(|b| snap.main.as_deref() != Some(b.local_name(&snap.remotes)))
+            .collect();
+        let mut by_remote: Vec<(&str, Vec<&str>)> = Vec::new();
+        for b in &doomed {
+            let local = b.local_name(&snap.remotes);
+            let remote = b.name.strip_suffix(local).and_then(|r| r.strip_suffix('/')).unwrap_or(snap.remote());
+            match by_remote.iter_mut().find(|(r, _)| *r == remote) {
+                Some((_, names)) => names.push(local),
+                None => by_remote.push((remote, vec![local])),
+            }
+        }
+        let mut plan = Plan::default();
+        for (remote, names) in &by_remote {
+            let mut args = vec!["push", *remote, "--delete"];
+            args.extend(names.iter().copied());
+            plan = plan.and(&args);
+        }
+        let n = doomed.len();
+        let mut action = Action::new(KeyBinding::ch('K'), "prune my remote", plan)
+            .explain(format!("deletes {n} remote branch{} you authored that have no local branch", if n == 1 { "" } else { "es" }))
+            .help(HELP_PRUNE_REMOTE_MINE)
+            .destructive();
+        if snap.user_email.is_none() && snap.user_name.is_none() {
+            action.verdict = Verdict::blocked("grove can't tell which branches are yours — set user.email or user.name first");
+        } else if doomed.is_empty() {
+            action.verdict = Verdict::blocked("no remote-only branches authored by you");
+        } else {
+            let name_w = doomed.iter().map(|b| b.name.chars().count()).max().unwrap_or(0).min(36);
+            let rows: Vec<String> = doomed
+                .iter()
+                .map(|b| {
+                    let row = format!("  {}  {}  {}  {}", pad(&b.name, name_w), short_oid(&b.oid), pad(&relative_age(b.time), 4), b.subject);
+                    truncate(&row, 84)
+                })
+                .collect();
+            let remotes: Vec<&str> = by_remote.iter().map(|(r, _)| *r).collect();
+            action.confirm = Some(format!(
+                "Delete {n} remote branch{} on {}? Everyone loses them.\n{}",
+                if n == 1 { "" } else { "es" },
+                remotes.join(", "),
+                rows.join("\n")
+            ));
         }
         action
     }
@@ -900,6 +954,33 @@ mod tests {
         assert!(a.destructive && !a.verdict.is_blocked());
         let confirm = a.confirm.unwrap();
         assert!(confirm.contains("gone-b  (unmerged)") && !confirm.contains("gone-a  (unmerged)"));
+    }
+
+    fn remote(name: &str, email: &str) -> Branch {
+        let raw = format!("refs/remotes/origin/{name}\0origin/{name}\0abc1234def\0\0\0100\0 \0\0\0subj\0Someone\0{email}\n");
+        Branch::parse_for_each_ref(raw.as_bytes()).remove(0)
+    }
+
+    #[test]
+    fn prune_remote_mine_deletes_only_my_remote_only_branches() {
+        let mut snap = snap();
+        snap.branches.extend([
+            remote("kept", "me@x.org"),
+            remote("mine-a", "ME@x.org"),
+            remote("theirs", "other@x.org"),
+            remote("mine-b", "me@x.org"),
+            remote("main", "me@x.org"),
+        ]);
+        let pre = HashMap::new();
+        assert!(ActionFactory::new(&snap, &pre).prune_remote_mine().verdict.is_blocked(), "no identity → blocked");
+        snap.user_email = Some("me@x.org".into());
+        let a = ActionFactory::new(&snap, &pre).prune_remote_mine();
+        assert_eq!(a.plan.display(Path::new(".")), "git push origin --delete mine-a mine-b");
+        assert!(a.destructive && !a.verdict.is_blocked());
+        let confirm = a.confirm.unwrap();
+        assert!(confirm.contains("origin/mine-a") && confirm.contains("abc1234") && !confirm.contains("theirs"));
+        snap.user_email = Some("nobody@x.org".into());
+        assert!(ActionFactory::new(&snap, &pre).prune_remote_mine().verdict.is_blocked());
     }
 
     #[test]

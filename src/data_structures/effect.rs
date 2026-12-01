@@ -18,6 +18,7 @@ pub enum Effect {
     CloseThen(Box<Effect>),
     Message(String),
     SetLogFilter(String),
+    SetBranchAuthorFilter(String),
     SetJournalSearch(String),
     /// Undo one specific entry (`u` on the Journal screen).
     UndoEntry(Box<JournalEntry>),

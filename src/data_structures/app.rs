@@ -641,7 +641,7 @@ impl App {
                 if remedy.destructive {
                     let mut action = Action::new(remedy.key, "remedy", remedy.plan.clone()).explain(remedy.consequence.clone()).destructive();
                     action.confirm = Some(format!("{}?{}", remedy.label, if remedy.recoverable { "" } else { " This can't be undone." }));
-                    self.modals.push(Modal::Confirm(ConfirmModal { action, via: "remedy".into(), parent }));
+                    self.modals.push(Modal::Confirm(ConfirmModal::new(action, "remedy".into(), parent)));
                 } else {
                     self.execute(remedy.plan, "remedy".into(), remedy.label, parent);
                 }
@@ -660,6 +660,7 @@ impl App {
                 self.message(m, color);
             }
             Effect::SetLogFilter(s) => self.log.set_filter(&s),
+            Effect::SetBranchAuthorFilter(s) => self.branches.set_author_filter(&s),
             Effect::SetJournalSearch(s) => self.journal_view.set_search(s),
             Effect::UndoEntry(e) => self.undo(Some(*e)),
         }
@@ -676,7 +677,7 @@ impl App {
             return;
         }
         if action.confirm.is_some() {
-            self.modals.push(Modal::Confirm(ConfirmModal { action, via, parent }));
+            self.modals.push(Modal::Confirm(ConfirmModal::new(action, via, parent)));
             return;
         }
         self.execute(action.plan, via, action.label.to_string(), parent);
@@ -720,6 +721,7 @@ impl App {
                     PromptKind::RenameBranch(b) => b.clone(),
                     PromptKind::MoveWorktree(p) => relative_to(p, &self.snap.workdir),
                     PromptKind::LogFilter => self.log.filter_input(),
+                    PromptKind::BranchAuthorFilter => self.branches.author_filter(),
                     PromptKind::RenamePipeline(p) => p.name.clone(),
                     PromptKind::PipelineStep { pipeline, at, replace: true } => pipeline.steps[*at].clone(),
                     _ => String::new(),

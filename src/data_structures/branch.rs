@@ -22,10 +22,12 @@ pub struct Branch {
     pub subject: String,
     /// Author of the tip commit.
     pub author: String,
+    /// Author email of the tip commit, without the angle brackets.
+    pub author_email: String,
 }
 
 impl Branch {
-    const FIELDS: &'static str = "%(refname)%00%(refname:short)%00%(objectname)%00%(upstream:short)%00%(upstream:track)%00%(committerdate:unix)%00%(HEAD)%00%(worktreepath)%00%(ahead-behind:MAIN)%00%(subject)%00%(authorname)";
+    const FIELDS: &'static str = "%(refname)%00%(refname:short)%00%(objectname)%00%(upstream:short)%00%(upstream:track)%00%(committerdate:unix)%00%(HEAD)%00%(worktreepath)%00%(ahead-behind:MAIN)%00%(subject)%00%(authorname)%00%(authoremail:trim)";
 
     /// The `--format` argument. `ahead-behind` needs git ≥ 2.41 and is left out when
     /// `main` is `None`.
@@ -75,6 +77,7 @@ impl Branch {
                 worktree: (!f[7].is_empty()).then(|| bytes_to_path(f[7])),
                 subject: lossy(f[9]),
                 author: f.get(10).map(|a| lossy(a)).unwrap_or_default(),
+                author_email: f.get(11).map(|a| lossy(a)).unwrap_or_default(),
             });
         }
         out
@@ -127,7 +130,9 @@ mod tests {
 
     #[test]
     fn parses_author() {
-        let raw = b"refs/heads/x\x00x\x00abc\x00\x00\x00100\x00 \x00\x00\x00subj\x00Ada Lovelace\n";
-        assert_eq!(Branch::parse_for_each_ref(raw)[0].author, "Ada Lovelace");
+        let raw = b"refs/heads/x\x00x\x00abc\x00\x00\x00100\x00 \x00\x00\x00subj\x00Ada Lovelace\x00ada@example.com\n";
+        let b = &Branch::parse_for_each_ref(raw)[0];
+        assert_eq!(b.author, "Ada Lovelace");
+        assert_eq!(b.author_email, "ada@example.com");
     }
 }

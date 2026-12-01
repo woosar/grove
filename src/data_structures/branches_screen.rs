@@ -4,7 +4,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::{Action, ActionPopup, Branch, Ctx, Effect, KeyBinding, Modal, QuickSwitcher, Snapshot};
+use super::{Action, ActionPopup, Branch, Ctx, Effect, InternalOp, KeyBinding, Modal, PromptKind, QuickSwitcher, Snapshot};
 use crate::helpers::{keep_visible, nav, pad, pad_left, relative_age, relative_age_long};
 
 /// What the branch table is ordered by; `o` cycles through these.
@@ -60,13 +60,39 @@ pub struct BranchesScreen {
     sort: SortKey,
     reverse: bool,
     anchor: Option<Rect>,
+    /// Only branches whose tip author matches (`a`); see `author_matches`.
+    author: Option<String>,
 }
 
 impl BranchesScreen {
+    pub fn author_filter(&self) -> String {
+        self.author.clone().unwrap_or_default()
+    }
+
+    pub fn set_author_filter(&mut self, input: &str) {
+        let v = input.trim();
+        self.author = (!v.is_empty()).then(|| v.to_string());
+        self.sel = 0;
+        self.offset = 0;
+    }
+
+    /// `me` means my own branches; anything else is a case-insensitive part of the
+    /// author's name or email.
+    fn author_matches(&self, b: &Branch, snap: &Snapshot) -> bool {
+        match self.author.as_deref() {
+            None => true,
+            Some(f) if f.eq_ignore_ascii_case("me") => snap.is_mine(b),
+            Some(f) => {
+                let f = f.to_lowercase();
+                b.author.to_lowercase().contains(&f) || b.author_email.to_lowercase().contains(&f)
+            }
+        }
+    }
+
     /// Locals first, then remote branches without a local counterpart.
     fn rows<'a>(&self, snap: &'a Snapshot) -> (Vec<&'a Branch>, usize) {
-        let mut locals: Vec<&Branch> = snap.local_branches().collect();
-        let mut remotes: Vec<&Branch> = snap.remote_only().collect();
+        let mut locals: Vec<&Branch> = snap.local_branches().filter(|b| self.author_matches(b, snap)).collect();
+        let mut remotes: Vec<&Branch> = snap.remote_only().filter(|b| self.author_matches(b, snap)).collect();
         self.sort.sort(&mut locals, self.reverse);
         self.sort.sort(&mut remotes, self.reverse);
         let n = locals.len();
@@ -105,6 +131,8 @@ impl BranchesScreen {
             ("u", "set upstream"),
             ("D", "prune merged"),
             ("X", "prune gone"),
+            ("K", "prune my remote"),
+            ("a", "author"),
             ("o", "sort"),
             ("v", "reverse"),
             ("?", "explain"),
@@ -124,6 +152,8 @@ impl BranchesScreen {
             KeyCode::Char('n') => return Some(Effect::run(f.new_branch(), "n")),
             KeyCode::Char('D') => return Some(Effect::run(f.prune_merged(), "D")),
             KeyCode::Char('X') => return Some(Effect::run(f.prune_gone(), "X")),
+            KeyCode::Char('K') => return Some(Effect::run(f.prune_remote_mine(), "K")),
+            KeyCode::Char('a') => return Some(Effect::Internal(InternalOp::Prompt(PromptKind::BranchAuthorFilter))),
             KeyCode::Char('/') => return Some(Effect::open(Modal::Switcher(QuickSwitcher::new(ctx)))),
             KeyCode::Char('o') => {
                 self.sort = self.sort.next();
@@ -162,7 +192,8 @@ impl BranchesScreen {
         let (rows, n_local) = self.rows(snap);
         self.sel = self.sel.min(rows.len().saturating_sub(1));
         let title = format!("Branches {} local {} {} remote {}", g.sep, n_local, g.sep, snap.branches.iter().filter(|b| b.remote).count());
-        let sort = format!("sort: {} {}", self.sort.label(), if self.reverse { g.tri_up } else { g.tri_down });
+        let author = self.author.as_deref().map(|a| format!("author: {a} {} ", g.sep)).unwrap_or_default();
+        let sort = format!("{author}sort: {} {}", self.sort.label(), if self.reverse { g.tri_up } else { g.tri_down });
         let block = t.pane(title, &sort, true);
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -194,7 +225,9 @@ impl BranchesScreen {
         for (i, b) in rows.iter().enumerate() {
             if i == n_local && i < rows.len() {
                 table.push(Line::raw(""));
-                table.push(Line::from(Span::styled("Remote only", t.dimmed())));
+                let mine = rows[n_local..].iter().filter(|b| snap.is_mine(b)).count();
+                let label = if mine > 0 { format!("Remote only {} {mine} yours, K deletes them", g.sep) } else { "Remote only".to_string() };
+                table.push(Line::from(Span::styled(label, t.dimmed())));
             }
             let selected = i == self.sel;
             if selected {
@@ -233,7 +266,9 @@ impl BranchesScreen {
         keep_visible(&mut self.offset, sel_line, body_h);
         self.anchor = Some(Rect::new(inner.x, inner.y + 2 + (sel_line - self.offset) as u16, inner.width, 1));
         lines.extend(table.into_iter().skip(self.offset).take(body_h));
-        if rows.is_empty() {
+        if rows.is_empty() && self.author.is_some() {
+            lines.push(Line::from(Span::styled("no branches by this author — a changes the filter", t.dimmed())));
+        } else if rows.is_empty() {
             lines.push(Line::from(Span::styled("no branches yet", t.dimmed())));
         } else if let Some(b) = rows.get(self.sel) {
             // fill the remaining space with a short description of the selection
@@ -279,5 +314,23 @@ mod tests {
         assert_eq!(order(SortKey::Upstream, false, &all), ["c", "b", "a"]);
         assert_eq!(order(SortKey::Name, true, &all), ["c", "b", "a"]);
         assert_eq!(SortKey::Upstream.next(), SortKey::Recent);
+    }
+
+    #[test]
+    fn filters_by_author_and_me() {
+        let snap = Snapshot {
+            branches: vec![branch("a", None, 1, "Ada Lovelace"), branch("b", None, 2, "Bob"), branch("c", None, 3, "ada")],
+            user_name: Some("Bob".into()),
+            ..Default::default()
+        };
+        let mut screen = BranchesScreen::default();
+        let names = |s: &BranchesScreen| s.rows(&snap).0.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&screen).len(), 3);
+        screen.set_author_filter("ADA");
+        assert_eq!(names(&screen), ["c", "a"]);
+        screen.set_author_filter("me");
+        assert_eq!(names(&screen), ["b"]);
+        screen.set_author_filter("  ");
+        assert_eq!(screen.author_filter(), "");
     }
 }

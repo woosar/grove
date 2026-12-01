@@ -92,6 +92,7 @@ impl PromptModal {
                 Action::new(KeyBinding::ch('L'), "lock", plan).explain("protects it from prune and remove")
             }
             PromptKind::LogFilter
+            | PromptKind::BranchAuthorFilter
             | PromptKind::JournalSearch
             | PromptKind::OpenRepo
             | PromptKind::Shell
@@ -111,6 +112,19 @@ impl PromptModal {
         let root = &ctx.snap.workdir;
         match &self.kind {
             PromptKind::LogFilter => "tokens: path:<dir>  author:<name>  since:2w  code:<text>  — anything else searches messages".to_string(),
+            PromptKind::BranchAuthorFilter => {
+                // the most frequent authors, as a hint of what to type
+                let mut counts: Vec<(&str, usize)> = Vec::new();
+                for b in ctx.snap.branches.iter().filter(|b| !b.author.is_empty()) {
+                    match counts.iter_mut().find(|(a, _)| *a == b.author) {
+                        Some((_, n)) => *n += 1,
+                        None => counts.push((&b.author, 1)),
+                    }
+                }
+                counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+                let names: Vec<&str> = counts.iter().take(5).map(|(a, _)| *a).collect();
+                format!("part of a name or email, me for yours, empty for everyone  {}  {}", ctx.theme.g.sep, names.join(", "))
+            }
             PromptKind::JournalSearch => "matches command lines, notes and stderr".to_string(),
             PromptKind::Shell => format!("runs in the worktree root, {}", home_tilde(root)),
             PromptKind::NewPipeline => "a name for this repo's pipeline, e.g. rebuild; steps are recorded next".to_string(),
@@ -134,6 +148,7 @@ impl PromptModal {
         let v = self.input.value.trim().to_string();
         match &self.kind {
             PromptKind::LogFilter => return Some(Effect::close_then(Effect::SetLogFilter(v))),
+            PromptKind::BranchAuthorFilter => return Some(Effect::close_then(Effect::SetBranchAuthorFilter(v))),
             PromptKind::JournalSearch => return Some(Effect::close_then(Effect::SetJournalSearch(v))),
             PromptKind::OpenRepo if !v.is_empty() => {
                 return Some(Effect::close_then(Effect::Internal(InternalOp::OpenWorktree(PathBuf::from(v)))));

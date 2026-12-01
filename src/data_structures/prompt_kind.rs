@@ -16,6 +16,8 @@ pub enum PromptKind {
     MoveWorktree(PathBuf),
     LockWorktree(PathBuf),
     LogFilter,
+    /// The Branches screen's author filter (`a`).
+    BranchAuthorFilter,
     JournalSearch,
     OpenRepo,
     /// `!` — runs a shell command in the worktree root.
@@ -40,6 +42,7 @@ impl PromptKind {
             PromptKind::MoveWorktree(_) => "Move worktree to",
             PromptKind::LockWorktree(_) => "Lock reason",
             PromptKind::LogFilter => "Log filter",
+            PromptKind::BranchAuthorFilter => "Filter branches by author",
             PromptKind::JournalSearch => "Search journal",
             PromptKind::OpenRepo => "Open repository",
             PromptKind::Shell => "Run command",
