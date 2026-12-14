@@ -1407,6 +1407,8 @@ mod tests {
         record(&mut app, "bad", &["echo first", "echo oops&& exit 3"]);
         press(&mut app, KeyCode::Enter);
         settle(&mut app);
+        // the list's footer has no room for the copy keys, so the Output pane names one
+        assert!(render_at(&mut app, 120, 35).contains("y copy"));
         // the hints fit a common terminal width without hiding how to switch panes
         for pane in ["steps", "output"] {
             press(&mut app, KeyCode::Tab);

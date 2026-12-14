@@ -414,7 +414,11 @@ impl PipelinesScreen {
             title.push(Span::styled(format!(" {} run {at}/{} ({running} running)", g.sep, runs.len()), t.dimmed()));
         }
         let title = Line::from(title);
-        let hint = if same_path(&run.root, &ctx.snap.workdir) { String::new() } else { format!("in {}", relative_to(&run.root, &ctx.snap.workdir)) };
+        let hint = if same_path(&run.root, &ctx.snap.workdir) {
+            "y copy".to_string()
+        } else {
+            format!("in {} {} y copy", relative_to(&run.root, &ctx.snap.workdir), g.sep)
+        };
         let block = t.pane(title, &hint, focused);
         let inner = block.inner(area);
         f.render_widget(block, area);
