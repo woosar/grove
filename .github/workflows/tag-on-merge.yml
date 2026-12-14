@@ -1,0 +1,102 @@
+# Tags every pull request merged into master with the next vMAJOR.MINOR.PATCH
+# and publishes a GitHub Release with the PR title and body as notes.
+# Bump rules: docs/versioning.md
+name: Tag on merge
+
+# Runs on the push that a merge makes, not on pull_request: that one gets a
+# read-only token for pull requests from forks, and GitHub blocks
+# pull_request_target in public repos.
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: write
+  pull-requests: read
+
+# Two merges in quick succession must not compute the same version. Without
+# queue: max, a new run cancels the one already waiting and its version is lost.
+concurrency:
+  group: tag-on-merge
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  find:
+    runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.find.outputs.number }}
+    steps:
+      - name: Find the pull request behind this push
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # GitHub can take a few seconds to link the commit to its pull request.
+          for attempt in 1 2 3 4 5 6; do
+            number="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+              --jq "[.[] | select(.merged_at != null and .merge_commit_sha == \"$GITHUB_SHA\")][0].number // empty")"
+            if [[ -n "$number" ]]; then break; fi
+            sleep 5
+          done
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          if [[ -z "$number" ]]; then
+            echo "::warning::$GITHUB_SHA is not a merged pull request, so it gets no version."
+          fi
+
+  tag:
+    needs: find
+    if: needs.find.outputs.number != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Read the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ needs.find.outputs.number }}
+        run: gh pr view "$NUMBER" --json title,body,url,headRefName,labels > "$RUNNER_TEMP/pr.json"
+
+      - name: Compute the next version
+        id: version
+        run: |
+          head_ref="$(jq -r .headRefName "$RUNNER_TEMP/pr.json")"
+          breaking="$(jq -r 'if any(.labels[]; .name == "breaking") then "breaking" else "not-breaking" end' "$RUNNER_TEMP/pr.json")"
+          latest="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+          next="$(bash .github/scripts/next-version.sh "$latest" "$head_ref" "$breaking")"
+          echo "Latest: ${latest:-none}, branch: $head_ref, $breaking -> $next"
+          echo "tag=$next" >> "$GITHUB_OUTPUT"
+
+      - name: Set the commit author
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Write the version into the manifests
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          bash .github/scripts/stamp-version.sh "$TAG"
+          git diff --quiet || git commit -am "Release $TAG"   # already there if this is a re-run
+          git pull --rebase origin master
+          git push origin HEAD:master
+
+      - name: Tag the release commit
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          SHA: HEAD
+        run: |
+          git tag -a "$TAG" "$SHA" -m "$(jq -r .title "$RUNNER_TEMP/pr.json")"
+          git push origin "refs/tags/$TAG"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          jq -r '"\(.body)\n\nPull request: \(.url)"' "$RUNNER_TEMP/pr.json" > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --verify-tag --title "$TAG: $(jq -r .title "$RUNNER_TEMP/pr.json")" --notes-file "$RUNNER_TEMP/notes.md"
