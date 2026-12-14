@@ -85,6 +85,8 @@ impl PipelinesScreen {
         self.set_view(Some(runs[next].id));
     }
 
+    /// The footer drops hints from the end when they don't fit, so the copy keys come after
+    /// the ones that run things and switch panes.
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.focus {
             Focus::List => vec![
@@ -97,6 +99,7 @@ impl PipelinesScreen {
                 ("!", "one-off command"),
                 ("tab", "pane"),
                 ("?", "explain"),
+                ("y/Y", "copy log/step"),
             ],
             Focus::Steps => vec![
                 ("a", "add"),
@@ -106,6 +109,7 @@ impl PipelinesScreen {
                 ("r", "run"),
                 ("x", "cancel run"),
                 ("tab", "pane"),
+                ("y/Y", "copy log/step"),
                 ("esc", "back"),
             ],
             Focus::Output => vec![
@@ -115,6 +119,7 @@ impl PipelinesScreen {
                 ("r", "run"),
                 ("x", "cancel run"),
                 ("tab", "pane"),
+                ("y/Y", "copy log/step"),
                 ("esc", "back"),
             ],
         }
@@ -126,6 +131,13 @@ impl PipelinesScreen {
 
     fn save(pipeline: Pipeline) -> Effect {
         Effect::Internal(InternalOp::SavePipeline { pipeline, next: None })
+    }
+
+    fn copy(text: Option<String>) -> Effect {
+        match text {
+            Some(text) => Effect::Internal(InternalOp::Copy(text)),
+            None => Effect::Message("there is no output to copy".into()),
+        }
     }
 
     pub fn handle_key(&mut self, key: &KeyEvent, ctx: &Ctx) -> Option<Effect> {
@@ -157,6 +169,8 @@ impl PipelinesScreen {
                     None => Effect::Message("nothing is running".into()),
                 });
             }
+            KeyCode::Char('y') => return Some(Self::copy(self.viewed(ctx).and_then(PipelineRun::log_text))),
+            KeyCode::Char('Y') => return Some(Self::copy(self.viewed(ctx).and_then(PipelineRun::last_step_text))),
             KeyCode::Char('r') => return self.preview(ctx).map(|a| Effect::run(a, "r")),
             _ => {}
         }
@@ -433,5 +447,79 @@ impl PipelinesScreen {
         self.scroll_back = self.scroll_back.min(rows.len().saturating_sub(h));
         let visible: Vec<Line> = rows.into_iter().skip(self.scroll_back).take(h).rev().collect();
         f.render_widget(Paragraph::new(visible), inner);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use super::super::{PipelineEvent, Snapshot, Theme};
+    use super::*;
+
+    fn press(screen: &mut PipelinesScreen, runs: &[PipelineRun], code: KeyCode) -> Option<Effect> {
+        let ctx = Ctx {
+            snap: &Snapshot::default(),
+            theme: &Theme::new(true, false),
+            preflight: &HashMap::new(),
+            tail: &[],
+            last_used: &HashMap::new(),
+            copy_files: &[],
+            pipelines: &[],
+            pipeline_runs: runs,
+        };
+        screen.handle_key(&KeyEvent::from(code), &ctx)
+    }
+
+    fn copied(effect: Option<Effect>) -> String {
+        match effect {
+            Some(Effect::Internal(InternalOp::Copy(text))) => text,
+            Some(Effect::Message(m)) => panic!("message instead of a copy: {m}"),
+            _ => panic!("nothing was copied"),
+        }
+    }
+
+    /// A run whose second step is going on.
+    fn two_step_run(id: u64, name: &str) -> PipelineRun {
+        let root = PathBuf::from("/repo");
+        let mut run = PipelineRun::new(id, name.into(), vec![format!("{name} one"), format!("{name} two")], root.clone());
+        run.on_event(PipelineEvent::StepStarted { step: 0, dir: root.clone() });
+        run.on_event(PipelineEvent::StepFinished { step: 0, state: StepState::Done });
+        run.on_event(PipelineEvent::StepStarted { step: 1, dir: root });
+        run
+    }
+
+    #[test]
+    fn y_copies_the_log_and_shift_y_the_last_step_from_every_pane() {
+        let runs = [two_step_run(1, "build")];
+        let mut screen = PipelinesScreen::default();
+        for focus in [Focus::List, Focus::Steps, Focus::Output] {
+            assert_eq!(screen.focus, focus);
+            assert_eq!(copied(press(&mut screen, &runs, KeyCode::Char('y'))), "$ build one\n$ build two");
+            assert_eq!(copied(press(&mut screen, &runs, KeyCode::Char('Y'))), "$ build two");
+            press(&mut screen, &runs, KeyCode::Tab);
+        }
+    }
+
+    #[test]
+    fn the_run_on_screen_is_copied_not_the_newest() {
+        let runs = [two_step_run(1, "build"), two_step_run(2, "test")];
+        let mut screen = PipelinesScreen { focus: Focus::Output, ..Default::default() };
+        assert_eq!(copied(press(&mut screen, &runs, KeyCode::Char('Y'))), "$ test two");
+        press(&mut screen, &runs, KeyCode::Char(','));
+        assert_eq!(copied(press(&mut screen, &runs, KeyCode::Char('Y'))), "$ build two");
+    }
+
+    #[test]
+    fn copying_without_output_only_shows_a_message() {
+        let silent = [PipelineRun::new(1, "build".into(), vec!["one".into()], PathBuf::from("/repo"))];
+        let runs: [&[PipelineRun]; 2] = [&[], &silent];
+        for runs in runs {
+            for key in ['y', 'Y'] {
+                let effect = press(&mut PipelinesScreen::default(), runs, KeyCode::Char(key));
+                assert!(matches!(effect, Some(Effect::Message(m)) if m.contains("no output to copy")));
+            }
+        }
     }
 }

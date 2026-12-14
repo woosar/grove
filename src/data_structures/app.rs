@@ -1400,6 +1400,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_step_can_be_copied_from_the_output_pane() {
+        let (root, repo) = scenario("pipeline-copy");
+        let mut app = app_for(&repo, &root);
+        settle(&mut app);
+        record(&mut app, "bad", &["echo first", "echo oops&& exit 3"]);
+        press(&mut app, KeyCode::Enter);
+        settle(&mut app);
+        // the hints fit a common terminal width without hiding how to switch panes
+        for pane in ["steps", "output"] {
+            press(&mut app, KeyCode::Tab);
+            let screen = render_at(&mut app, 120, 35);
+            let hints = screen.lines().last().unwrap();
+            assert!(hints.contains("pane") && hints.contains("copy log/step"), "{pane}: {hints}");
+        }
+        // the effect only: applying it would write to the terminal the tests run in
+        let key = KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT);
+        let Some(Effect::Internal(InternalOp::Copy(text))) = app.pipelines_view.handle_key(&key, &ctx!(app)) else {
+            panic!("Y didn't copy");
+        };
+        assert_eq!(text, "$ echo oops&& exit 3\noops\nexit 3");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_missing_directory_fails_the_cd_step() {
         let (root, repo) = scenario("pipeline-cd");
         let mut app = app_for(&repo, &root);

@@ -147,7 +147,6 @@ impl StyledLine {
     }
 
     /// The text without styles.
-    #[cfg(test)]
     pub fn text(&self) -> String {
         self.segments.iter().map(|(_, t)| t.as_str()).collect()
     }
