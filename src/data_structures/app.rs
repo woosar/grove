@@ -152,7 +152,7 @@ impl App {
         Ok(app)
     }
 
-    /// The color scheme picked on the Themes screen, else grove's own.
+    /// The color scheme picked on the Themes screen, else the default.
     fn saved_theme(journal: &Mutex<Journal>, ascii: bool) -> Theme {
         let id = journal.lock().ok().and_then(|j| j.setting("theme"));
         let palette = id.as_deref().and_then(Palette::by_id).unwrap_or(&Palette::DEFAULT);
@@ -1840,4 +1840,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn only_a_missing_theme_setting_falls_back_to_the_default() {
+        let journal = Mutex::new(Journal::open_in_memory().unwrap());
+        assert_eq!(App::saved_theme(&journal, false).palette.id(), "github dark");
+        journal.lock().unwrap().set_setting("theme", "grove dark").unwrap();
+        assert_eq!(App::saved_theme(&journal, false).palette.id(), "grove dark");
+    }
 }

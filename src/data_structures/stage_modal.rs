@@ -189,7 +189,10 @@ impl StageModal {
         let mut lines = vec![
             Line::from(vec![
                 Span::styled(format!("{checked} of {} checked", self.rows.len()), t.text()),
-                Span::styled(format!("  {} green: staged now  {} amber: not staged", g.sep, g.sep), t.dimmed()),
+                Span::styled(format!("  {} ", g.sep), t.dimmed()),
+                Span::styled("staged now", t.s(t.ok)),
+                Span::styled(format!("  {} ", g.sep), t.dimmed()),
+                Span::styled("not staged", t.s(t.accent)),
             ]),
             Line::from(Span::styled("─".repeat(inner_w), t.s(t.border))),
         ];

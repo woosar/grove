@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, BorderType, Padding};
 use super::{Commit, Glyphs, GraphRow, Palette, RefKind};
 use crate::helpers::{color, pad, pad_left, relative_age, short_oid, str_width};
 
-/// Palette and glyphs (§9). Dark ground, amber accent, cyan for branch names.
+/// Palette and glyphs (§9). The colors come from a [`Palette`].
 #[derive(Clone, Debug)]
 pub struct Theme {
     pub bg: Color,
@@ -29,7 +29,7 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// grove's own colors.
+    /// The default scheme.
     #[cfg(test)]
     pub fn new(truecolor: bool, ascii: bool) -> Self {
         Theme::from_palette(&Palette::DEFAULT, truecolor, ascii)
@@ -77,7 +77,7 @@ impl Theme {
         Style::new().fg(fg).add_modifier(Modifier::BOLD)
     }
 
-    /// Graph lanes rotate through the palette: amber, cyan, violet, green, red.
+    /// Graph lanes rotate through the palette: accent, branch, tag, ok, err.
     pub fn lane(&self, lane: usize) -> Color {
         [self.accent, self.branch, self.tag, self.ok, self.err][lane % 5]
     }
@@ -105,7 +105,7 @@ impl Theme {
     }
 
     /// A titled pane: rounded border, title inset top-left, key hint inset top-right.
-    /// Focus turns border and title amber.
+    /// Focus gives border and title the accent color.
     pub fn pane<'a>(&self, title: impl Into<Line<'a>>, hint: &str, focused: bool) -> Block<'a> {
         let edge = if focused { self.accent } else { self.border };
         let title_color = if focused { self.accent } else { self.dim };
