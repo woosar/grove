@@ -594,7 +594,7 @@ impl App {
 
     fn open_help(&mut self) {
         let modal = match self.screen_preview() {
-            Some(a) => HelpModal::for_action(&a),
+            Some(a) => HelpModal::for_action(&a).with_keys(self.keymap()),
             None => HelpModal::new(format!("? {}", self.screen.title()), self.keymap()),
         };
         self.modals.push(Modal::Help(modal));
@@ -611,7 +611,7 @@ impl App {
             ("p / P", "pull (fetch without upstream) / push"),
             (":", "raw git prompt (journaled)"),
             ("!", "run a shell command in the worktree root"),
-            ("?", "explain the highlighted action"),
+            ("?", "explain the highlighted action, list the keys"),
             ("u", "undo the last change (reflog)"),
             ("H", "git reset --hard HEAD (asks first)"),
             ("C", "git clean -fd (asks first)"),
@@ -1837,6 +1837,44 @@ mod tests {
         settle(&mut app);
         assert_eq!(app.tabs.len(), 2, "{}", render(&mut app));
         assert_eq!(app.snap.status.branch.as_deref(), Some("feat/fresh"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn help_shows_the_explanation_and_the_key_list() {
+        let (root, repo) = scenario("help-keys");
+        let mut app = app_for(&repo, &root);
+        settle(&mut app);
+        record(&mut app, "hello", &["echo hi"]);
+        let help = app.screen_preview().expect("a saved pipeline is highlighted").long_help;
+        press(&mut app, KeyCode::Char('?'));
+        let screen = render_at(&mut app, 160, 60);
+        let at = |needle: &str| screen.find(needle).unwrap_or_else(|| panic!("no {needle:?}:\n{screen}"));
+        let start: String = help.chars().take(20).collect();
+        assert!(at(&start) < at(" Keys "), "{screen}");
+        assert!(at(" Keys ") < at(&format!("{:<20} cycle panes", "tab / shift-tab")), "{screen}");
+        at(&format!("{:<20} copy log/step", "y/Y"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn help_scrolls_back_up_at_once_after_hitting_the_end() {
+        let (root, repo) = scenario("help-scroll");
+        let mut app = app_for(&repo, &root);
+        settle(&mut app);
+        record(&mut app, "hello", &["echo hi"]);
+        press(&mut app, KeyCode::Char('?'));
+        let top = render_at(&mut app, 80, 24);
+        assert!(!top.contains("copy log/step"), "{top}");
+        for _ in 0..20 {
+            press(&mut app, KeyCode::PageDown);
+        }
+        let end = render_at(&mut app, 80, 24);
+        assert!(end.contains(&format!("{:<20} copy log/step", "y/Y")), "{end}");
+        press(&mut app, KeyCode::Char('k'));
+        assert_ne!(render_at(&mut app, 80, 24), end);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(render_at(&mut app, 80, 24), end);
         let _ = std::fs::remove_dir_all(root);
     }
 

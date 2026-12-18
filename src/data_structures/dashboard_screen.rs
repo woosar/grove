@@ -131,7 +131,7 @@ impl DashboardScreen {
             ("S", "commit+push"),
             ("U", "untrack"),
             (":", "raw git"),
-            ("?", "help"),
+            ("?", "help/keys"),
             ("q", "quit"),
         ]
     }

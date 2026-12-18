@@ -98,7 +98,7 @@ impl PipelinesScreen {
                 ("d", "delete"),
                 ("!", "one-off command"),
                 ("tab", "pane"),
-                ("?", "explain"),
+                ("?", "help/keys"),
                 ("y/Y", "copy log/step"),
             ],
             Focus::Steps => vec![
