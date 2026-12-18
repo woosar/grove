@@ -21,7 +21,12 @@ pub struct GitOutput {
 impl GitOutput {
     pub fn run(args: &[OsString], cwd: &Path) -> GitOutput {
         let started = Instant::now();
-        let result = Command::new("git")
+        let mut command = Command::new("git");
+        // tests build their repositories in the temp folder, which may itself be inside
+        // one: keep git from finding that one
+        #[cfg(test)]
+        command.env("GIT_CEILING_DIRECTORIES", std::env::temp_dir());
+        let result = command
             .arg("-c")
             .arg("color.ui=never")
             .args(args)
