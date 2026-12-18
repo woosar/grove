@@ -127,7 +127,7 @@ impl JournalScreen {
             ("/", "search"),
             ("f", "failed only"),
             ("E", "export .sh"),
-            ("?", "explain"),
+            ("?", "help/keys"),
         ]
     }
 

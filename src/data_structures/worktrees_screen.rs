@@ -53,7 +53,7 @@ impl WorktreesScreen {
             ("L", "lock / unlock"),
             ("m", "move"),
             ("ctrl-tab", "next worktree tab"),
-            ("?", "explain"),
+            ("?", "help/keys"),
         ]
     }
 

@@ -135,7 +135,7 @@ impl BranchesScreen {
             ("a", "author"),
             ("o", "sort"),
             ("v", "reverse"),
-            ("?", "explain"),
+            ("?", "help/keys"),
         ]
     }
 

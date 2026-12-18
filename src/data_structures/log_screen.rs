@@ -258,7 +258,7 @@ impl LogScreen {
             ("/", "filter"),
             ("b", "branches"),
             ("tab", "files"),
-            ("?", "explain"),
+            ("?", "help/keys"),
         ]
     }
 
