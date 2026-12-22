@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 
-use super::{AffectedItem, ChangeArea, InternalOp, Plan, PromptKind, Remedy, ScreenId, Snapshot};
-use crate::helpers::{command_line, relative_to, same_path, to_os_args};
+use super::{AffectedItem, ChangeArea, InternalOp, Plan, PromptKind, Remedy, ScreenId, Snapshot, Step};
+use crate::helpers::{command_line, modified_unix, now_unix, relative_age_long, relative_to, same_path, to_os_args};
 
 /// A failed git command, classified from its stderr (git runs with `LC_ALL=C`, so the
 /// phrases are stable). Carries the concrete names needed to explain it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GroveError {
+    /// Another git command holds a lock file, or crashed and left it behind.
+    LockFile { path: PathBuf },
     WouldOverwrite { op: String, target: Option<String>, files: Vec<String> },
     BranchInOtherWorktree { branch: String, path: PathBuf },
     MergeConflict { op: String, files: Vec<String> },
@@ -54,8 +56,26 @@ fn quoted_tail(text: &str, marker: &str) -> Option<String> {
     Some(rest[..rest.find('\'')?].to_string())
 }
 
+/// The lock file git couldn't create because it exists already. Lines from the remote are
+/// skipped: their paths are on the server.
+fn lock_path(output: &str) -> Option<PathBuf> {
+    // a remote's progress line can end in `\r` and share its `\n` line with the next one
+    output.split(['\n', '\r']).filter(|l| !l.trim_start().starts_with("remote:")).find_map(|l| {
+        let (_, rest) = l.split_once("Unable to create '")?;
+        // up to the message, not to the next quote: the path may contain one
+        let (stem, _) = rest.split_once(".lock': File exists")?;
+        Some(PathBuf::from(format!("{stem}.lock")))
+    })
+}
+
 impl GroveError {
+    /// A lock younger than this may well belong to a command that is still running.
+    const FRESH_LOCK_SECS: i64 = 60;
+
     pub fn classify(args: &[String], exit: Option<i32>, output: &str) -> GroveError {
+        if let Some(path) = lock_path(output) {
+            return GroveError::LockFile { path };
+        }
         let sub = subcommand(args);
         if output.contains("would be overwritten by") || output.contains("Your local changes to the following files would be overwritten") {
             let files = output
@@ -145,6 +165,7 @@ impl GroveError {
     /// Two or three words for tables: `conflict`, `rejected`, …
     pub fn kind_label(&self) -> &'static str {
         match self {
+            GroveError::LockFile { .. } => "lock file",
             GroveError::WouldOverwrite { .. } => "would overwrite",
             GroveError::BranchInOtherWorktree { .. } => "in other worktree",
             GroveError::MergeConflict { .. } => "conflict",
@@ -164,6 +185,11 @@ impl GroveError {
     pub fn headline(&self) -> (String, String, String) {
         let s = String::new;
         match self {
+            GroveError::LockFile { path } => (
+                "The lock file ".into(),
+                path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                " is in the way.".into(),
+            ),
             GroveError::WouldOverwrite { target: Some(t), files, .. } => (
                 "Can't switch to ".into(),
                 t.clone(),
@@ -200,6 +226,7 @@ impl GroveError {
 
     pub fn explanation(&self) -> String {
         match self {
+            GroveError::LockFile { .. } => "Another git command is still running, or one crashed and left its lock behind, so git stopped at this step. Steps that ran before it stay done; both ways below carry on from here. The lock:".into(),
             GroveError::WouldOverwrite { target: Some(t), .. } => format!(
                 "Git refused, so nothing was lost. These files have uncommitted edits and are different on {t}, so switching would have to replace your version:"
             ),
@@ -230,6 +257,7 @@ impl GroveError {
     /// The `?` text: why git behaves this way.
     pub fn why(&self) -> &'static str {
         match self {
+            GroveError::LockFile { .. } => "Before git writes to the index or a branch, it creates a file ending in .lock next to it and deletes it afterwards. While that file exists, every other git command keeps its hands off, so two of them can never write at the same time. A git command that crashed or was killed can't clean up, and its lock stays behind.\n\nIf another git command is still running, for example a commit waiting in an editor, let it finish and try again. Only remove the lock when you're sure none is: removing one that's in use lets two commands write at once, which can damage the index.",
             GroveError::WouldOverwrite { .. } => "Switching branches rewrites the files in your checkout to match the target branch. For files you haven't touched that's harmless. But when a file has uncommitted edits AND differs on the target, git would have to throw your edits away to write its version — and uncommitted edits exist nowhere else. So git refuses the whole switch.\n\nWays through: keep your edits somewhere (a commit, the stash, or a separate worktree where you don't need to switch at all), or explicitly discard them.",
             GroveError::BranchInOtherWorktree { .. } => "All worktrees of a repository share one set of branches. If two worktrees had the same branch checked out, a commit in one would silently change the files the other expects under it. Git prevents that by allowing each branch in only one worktree.\n\nUse the existing worktree, or remove it first.",
             GroveError::MergeConflict { .. } => "Git combines changes line by line. When both sides changed the same lines differently, it can't know which version you want, so it writes both into the file between <<<<<<< and >>>>>>> markers and stops.\n\nEdit each file to the version you want, stage it with `git add`, then continue. Or abort, which restores everything to before the operation.",
@@ -245,11 +273,23 @@ impl GroveError {
         }
     }
 
-    /// Ranked ways out, safest first. Destructive ones come last.
-    pub fn remedies(&self, args: &[String], snap: &Snapshot, affected: &[AffectedItem]) -> Vec<Remedy> {
+    /// Ranked ways out, safest first. Destructive ones come last. `retry` runs the failed
+    /// step and the rest of its plan again, where it failed.
+    pub fn remedies(&self, args: &[String], snap: &Snapshot, affected: &[AffectedItem], retry: &Plan) -> Vec<Remedy> {
         let rel = |p: &Path| relative_to(p, &snap.workdir);
         let rerun = || args.to_vec();
         match self {
+            GroveError::LockFile { path } => {
+                let mut remove = retry.clone();
+                remove.steps.insert(0, Step::RemoveLock(path.clone()));
+                let fresh = modified_unix(path).is_ok_and(|m| now_unix() - m < Self::FRESH_LOCK_SECS);
+                vec![
+                    Remedy::new('r', "try again", retry.clone(), "removes nothing; works once the other git command is done"),
+                    Remedy::new('F', "remove the lock & try again", remove, "only if no other git command is running here, or the index can get damaged")
+                        .warning(fresh.then(|| "the lock is less than a minute old, so a git command may still be running".to_string()))
+                        .destructive(true),
+                ]
+            }
             GroveError::WouldOverwrite { target: Some(t), files, .. } => {
                 let mut out = Vec::new();
                 if snap.other_worktree_with(t).is_none() {
@@ -423,6 +463,17 @@ impl GroveError {
         }
     }
 
+    /// The Affected box for a lock file: where it is, seen from `cwd`, and how old.
+    pub fn affected_lock(path: &Path, cwd: &Path) -> AffectedItem {
+        let detail = match modified_unix(path) {
+            Ok(m) if now_unix() - m < Self::FRESH_LOCK_SECS => "created just now".to_string(),
+            Ok(m) => format!("created {}", relative_age_long(m)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "already gone, so trying again should work".to_string(),
+            Err(e) => format!("couldn't read its age: {e}"),
+        };
+        AffectedItem { marker: 'L', name: relative_to(path, cwd), detail, fine: false }
+    }
+
     /// The Affected box for the overwrite case: every dirty file and which side differs.
     pub fn affected_files(files: &[String], target: Option<&str>, snap: &Snapshot, commits_touching: impl Fn(&str) -> usize) -> Vec<AffectedItem> {
         let mut out = Vec::new();
@@ -543,11 +594,61 @@ mod tests {
     }
 
     #[test]
+    fn lock_files() {
+        let e = classify("add a", 128, include_str!("../../tests/fixtures/err_index_lock.txt"));
+        assert_eq!(e, GroveError::LockFile { path: "C:/src/it's repo/.git/index.lock".into() });
+        assert_eq!(e.headline().1, "index.lock");
+        let e = classify("stash push", 128, include_str!("../../tests/fixtures/err_index_lock_stash.txt"));
+        assert_eq!(e, GroveError::LockFile { path: "C:/src/repo/.git/index.lock".into() });
+        let e = classify("branch -D b", 1, include_str!("../../tests/fixtures/err_ref_lock.txt"));
+        assert_eq!(e, GroveError::LockFile { path: "C:/src/repo/.git/refs/heads/b.lock".into() });
+        let head = "fatal: cannot lock ref 'HEAD': Unable to create '/src/repo/.git/HEAD.lock': File exists.";
+        assert_eq!(classify("commit -m x", 128, head), GroveError::LockFile { path: "/src/repo/.git/HEAD.lock".into() });
+    }
+
+    #[test]
+    fn a_lock_on_the_remote_is_not_a_local_file() {
+        let out = include_str!("../../tests/fixtures/err_remote_ref_lock.txt");
+        assert!(matches!(classify("push o main", 1, out), GroveError::Unknown { .. }));
+        let after_progress = format!("remote: Counting objects: 50%\r{out}");
+        assert!(matches!(classify("push o main", 1, &after_progress), GroveError::Unknown { .. }));
+    }
+
+    #[test]
+    fn other_failures_to_create_a_file_are_not_lock_files() {
+        let e = classify("add a", 128, "fatal: Unable to create '/src/repo/.git/index.lock': Permission denied");
+        assert!(matches!(e, GroveError::Unknown { .. }));
+    }
+
+    #[test]
+    fn lock_remedies_carry_on_where_the_plan_failed() {
+        let e = GroveError::LockFile { path: "/src/grove/.git/worktrees/x/index.lock".into() };
+        let snap = Snapshot { workdir: PathBuf::from("/src/grove"), ..Default::default() };
+        let retry = Plan::git(&["reset", "--hard", "HEAD"])
+            .and(&["clean", "-fd"])
+            .then(InternalOp::GoTo(ScreenId::Dashboard))
+            .with_output()
+            .in_dir(PathBuf::from("/src/grove.wt/x"));
+        let remedies = e.remedies(&split_shell_words("reset --hard HEAD").unwrap(), &snap, &[], &retry);
+        assert_eq!(remedies.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["try again", "remove the lock & try again"]);
+        assert_eq!(remedies[0].plan, retry);
+        assert!(!remedies[0].destructive && remedies[1].destructive);
+        assert_eq!(remedies[1].warning, None, "the file doesn't exist");
+        let remove = &remedies[1].plan;
+        assert_eq!(remove.steps[1..], retry.steps[..]);
+        assert_eq!((&remove.then, &remove.cwd, remove.show_output), (&retry.then, &retry.cwd, true));
+        assert_eq!(
+            remove.display(&snap.workdir),
+            "cd ../grove.wt/x && rm ../../grove/.git/worktrees/x/index.lock && git reset --hard HEAD && git clean -fd"
+        );
+    }
+
+    #[test]
     fn overwrite_remedies_in_documented_order() {
         let e = GroveError::WouldOverwrite { op: "switch".into(), target: Some("main".into()), files: vec!["Cargo.toml".into()] };
         let snap = Snapshot { workdir: PathBuf::from("/src/grove"), main_worktree: PathBuf::from("/src/grove"), repo_name: "grove".into(), ..Default::default() };
         let affected = GroveError::affected_files(&["Cargo.toml".into()], Some("main"), &snap, |_| 1);
-        let remedies = e.remedies(&split_shell_words("switch main").unwrap(), &snap, &affected);
+        let remedies = e.remedies(&split_shell_words("switch main").unwrap(), &snap, &affected, &Plan::default());
         let labels: Vec<&str> = remedies.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(labels, ["open main in a worktree", "stash · switch · re-apply", "commit first, then switch", "discard my edits & switch"]);
         assert!(remedies[1].warning.as_deref().unwrap().contains("Cargo.toml"));

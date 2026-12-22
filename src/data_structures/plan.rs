@@ -72,7 +72,9 @@ impl Plan {
                 None => "grove: nothing to do".to_string(),
             };
         }
-        let line = self.steps.iter().map(|s| s.display(cwd)).collect::<Vec<_>>().join(" && ");
+        // after a `cd`, paths are relative to the new directory
+        let base = self.cwd.as_deref().unwrap_or(cwd);
+        let line = self.steps.iter().map(|s| s.display(base)).collect::<Vec<_>>().join(" && ");
         match &self.cwd {
             Some(dir) if !same_path(dir, cwd) => format!("cd {} && {line}", relative_to(dir, cwd)),
             _ => line,

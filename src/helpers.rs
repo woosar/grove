@@ -546,6 +546,28 @@ pub fn remove_leftover_dir(path: &Path, stop_at: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// When `path` was last written, in unix seconds.
+pub fn modified_unix(path: &Path) -> std::io::Result<i64> {
+    let modified = std::fs::symlink_metadata(path)?.modified()?;
+    Ok(modified.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0))
+}
+
+/// Deletes a lock file git left behind; one that is already gone is fine. Refuses
+/// anything that isn't a regular file named `*.lock`.
+pub fn remove_lock_file(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if !path.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".lock")) {
+        return Err(Error::new(ErrorKind::InvalidInput, "it isn't a lock file"));
+    }
+    let removed = std::fs::symlink_metadata(path).and_then(|meta| {
+        if meta.is_file() { std::fs::remove_file(path) } else { Err(Error::new(ErrorKind::InvalidInput, "it isn't a regular file")) }
+    });
+    match removed {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
 /// Word-wraps to `width` cells; overlong words are hard-split. Keeps empty lines.
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
