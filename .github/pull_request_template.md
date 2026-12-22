@@ -14,7 +14,7 @@
 
 ## Plan review
 
-<!-- Only for PRs that carry out a signed-off plan; delete this section otherwise. See .claude/rules/git-workflow.md. -->
+<!-- Only for PRs that carry out a signed-off plan; delete this section otherwise. See .claude/workflow/finishing-work.md. -->
 
 - **Result vs. plan:** 
 - **What went wrong:** 
