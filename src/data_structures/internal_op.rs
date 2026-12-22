@@ -36,6 +36,29 @@ pub enum InternalOp {
 }
 
 impl InternalOp {
+    /// Whether it opens a part of grove that works on the active worktree, so that it
+    /// can't help with a problem in another one.
+    pub fn is_about_active_worktree(&self) -> bool {
+        match self {
+            InternalOp::GoTo(_)
+            | InternalOp::CommitDialog { .. }
+            | InternalOp::ResetMenu(_)
+            | InternalOp::EditRaw(_)
+            | InternalOp::RunPipeline(_)
+            | InternalOp::RunShell(_)
+            | InternalOp::WriteDiff { .. } => true,
+            InternalOp::OpenWorktree(_)
+            | InternalOp::Copy(_)
+            | InternalOp::Prompt(_)
+            | InternalOp::NewWorktreeForm(_)
+            | InternalOp::CancelPipeline(_)
+            | InternalOp::CreatePipeline(_)
+            | InternalOp::SavePipeline { .. }
+            | InternalOp::DeletePipeline(_)
+            | InternalOp::SetTheme(_) => false,
+        }
+    }
+
     /// Paths are shown relative to `cwd`, like the git commands next to them.
     pub fn describe(&self, cwd: &Path) -> String {
         match self {

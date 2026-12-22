@@ -1267,6 +1267,136 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Leaves an unfinished merge of main, with a conflict in Cargo.toml, in `dir`.
+    fn start_conflicting_merge(dir: &Path) {
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nversion = \"9.9.9\"\n").unwrap();
+        git(dir, &["commit", "-qam", "bump the version"]);
+        let out = Command::new("git").args(["merge", "main"]).current_dir(dir).output().unwrap();
+        assert!(!out.status.success(), "no conflict");
+        assert!(merging(dir));
+    }
+
+    fn merging(dir: &Path) -> bool {
+        Command::new("git").args(["rev-parse", "-q", "--verify", "MERGE_HEAD"]).current_dir(dir).output().unwrap().status.success()
+    }
+
+    /// Key and label of every remedy in the error dialog on top.
+    fn remedies(app: &mut App) -> Vec<(KeyCode, String)> {
+        let Some(Modal::Error(dialog)) = app.modals.last() else { panic!("no error dialog:\n{}", render(app)) };
+        dialog.report.remedies.iter().map(|r| (r.key.code, r.label.clone())).collect()
+    }
+
+    fn keyed(expected: &[(char, &str)]) -> Vec<(KeyCode, String)> {
+        expected.iter().map(|(k, l)| (KeyCode::Char(*k), l.to_string())).collect()
+    }
+
+    #[test]
+    fn files_that_would_carry_over_fine_are_listed_in_the_error_dialog() {
+        let (root, repo) = scenario("fine");
+        let wt = root.join("repo.wt").join("log-graph");
+        // main changed the first file, but not the second
+        std::fs::write(wt.join("Cargo.toml"), "edited").unwrap();
+        std::fs::write(wt.join("store.rs"), "edited").unwrap();
+        git(&repo, &["branch", "target", "main"]);
+        let mut app = app_for(&wt, &root);
+        settle(&mut app);
+        app.execute(Plan::git(&["switch", "target"]), "t".into(), "t".into(), None);
+        settle(&mut app);
+        let screen = render(&mut app);
+        let row = |start: &str| -> Vec<char> {
+            let line = screen.lines().find(|l| l.contains(start)).unwrap_or_else(|| panic!("no {start:?}:\n{screen}"));
+            line.chars().collect()
+        };
+        let (problem, fine) = (row("│ M Cargo.toml  yours: "), row("│ · store.rs    changed, but identical on target"));
+        let borders = |row: &[char]| row.iter().enumerate().filter(|(_, c)| **c == '│').map(|(i, _)| i).collect::<Vec<_>>();
+        assert_eq!(borders(&problem), borders(&fine), "{screen}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_remedy_runs_in_the_worktree_where_the_command_failed() {
+        let (root, repo) = scenario("remedy-wt");
+        let wt = root.join("repo.wt").join("log-graph");
+        // a merge of its own in the active worktree, which must survive
+        start_conflicting_merge(&repo);
+        std::fs::write(wt.join("Cargo.toml"), "[package]\nversion = \"8.8.8\"\n").unwrap();
+        git(&wt, &["commit", "-qam", "bump the version here"]);
+        let mut app = app_for(&repo, &root);
+        settle(&mut app);
+        app.execute(Plan::git(&["merge", "main"]).in_dir(wt.clone()), "t".into(), "t".into(), None);
+        settle(&mut app);
+        assert!(merging(&wt));
+        assert_eq!(remedies(&mut app), keyed(&[('a', "abort the merge"), ('o', "open that worktree"), ('c', "continue after resolving")]));
+        let screen = render(&mut app);
+        assert!(screen.contains("cd ../repo.wt/log-graph && git merge --abort"), "{screen}");
+        press(&mut app, KeyCode::Char('a'));
+        settle(&mut app);
+        assert!(merging(&repo), "the merge in the active worktree was aborted");
+        assert!(!merging(&wt), "the failed merge is still there");
+        assert_eq!(journal(&app, false)[0].worktree, norm_path(&wt));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remedies_for_another_worktree_open_it_instead_of_working_on_the_active_one() {
+        let (root, repo) = scenario("remedy-open");
+        let wt = root.join("repo.wt").join("log-graph");
+        std::fs::write(wt.join("Cargo.toml"), "edited").unwrap();
+        std::fs::write(wt.join("store.rs"), "edited").unwrap();
+        git(&repo, &["branch", "target", "main"]);
+        let mut app = app_for(&repo, &root);
+        settle(&mut app);
+
+        app.execute(Plan::git(&["switch", "target"]).in_dir(wt.clone()), "t".into(), "t".into(), None);
+        settle(&mut app);
+        let expected = [
+            ('W', "open target in a worktree"),
+            ('s', "stash · switch · re-apply"),
+            ('o', "open that worktree"),
+            ('F', "discard my edits & switch"),
+        ];
+        assert_eq!(remedies(&mut app), keyed(&expected));
+        // store.rs is only changed over there
+        let Some(Modal::Error(dialog)) = app.modals.last() else { unreachable!() };
+        let affected: Vec<_> = dialog.report.affected.iter().map(|a| (a.name.as_str(), a.fine)).collect();
+        assert_eq!(affected, [("Cargo.toml", false), ("store.rs", true)]);
+        // relative to where it runs, not to the active worktree
+        let command = dialog.report.remedies[0].plan.display(&repo);
+        assert_eq!(command, "cd ../repo.wt/log-graph && git worktree add ../target target");
+        press(&mut app, KeyCode::Esc);
+
+        app.execute(Plan::git(&["frobnicate"]).in_dir(wt.clone()), "t".into(), "t".into(), None);
+        settle(&mut app);
+        assert_eq!(remedies(&mut app), keyed(&[('y', "copy the error"), ('o', "open that worktree")]));
+        press(&mut app, KeyCode::Char('o'));
+        settle(&mut app);
+        assert!(same_path(&app.snap.workdir, &wt), "{}", app.snap.workdir.display());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remedies_for_the_active_worktree_stay_as_they_are() {
+        let (root, repo) = scenario("remedy-active");
+        std::fs::write(repo.join("Cargo.toml"), "[package]\nversion = \"9.9.9\"\n").unwrap();
+        git(&repo, &["commit", "-qam", "bump the version"]);
+        let mut app = app_for(&repo, &root);
+        settle(&mut app);
+        // named explicitly, like the journal does for a rerun
+        app.execute(Plan::git(&["merge", "main"]).in_dir(PathBuf::from(norm_path(&repo))), "t".into(), "t".into(), None);
+        settle(&mut app);
+        assert_eq!(remedies(&mut app), keyed(&[('a', "abort the merge"), ('o', "open the conflicted files"), ('c', "continue after resolving")]));
+        let Some(Modal::Error(dialog)) = app.modals.last() else { unreachable!() };
+        assert_eq!(dialog.report.remedies[0].plan, Plan::git(&["merge", "--abort"]));
+        press(&mut app, KeyCode::Char('a'));
+        settle(&mut app);
+        assert!(!merging(&repo));
+
+        app.execute(Plan::git(&["frobnicate"]), "t".into(), "t".into(), None);
+        settle(&mut app);
+        assert_eq!(remedies(&mut app), keyed(&[('y', "copy the error"), ('e', "edit and retry")]));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn a_leftover_lock_is_removed_after_asking_and_the_plan_carries_on() {
         let (root, repo) = scenario("lock");

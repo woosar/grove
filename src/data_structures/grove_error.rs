@@ -274,9 +274,10 @@ impl GroveError {
     }
 
     /// Ranked ways out, safest first. Destructive ones come last. `retry` runs the failed
-    /// step and the rest of its plan again, where it failed.
+    /// step and the rest of its plan again, where it failed. `snap` is of that worktree, and
+    /// paths in the commands are relative to that directory.
     pub fn remedies(&self, args: &[String], snap: &Snapshot, affected: &[AffectedItem], retry: &Plan) -> Vec<Remedy> {
-        let rel = |p: &Path| relative_to(p, &snap.workdir);
+        let rel = |p: &Path| relative_to(p, retry.cwd.as_deref().unwrap_or(&snap.workdir));
         let rerun = || args.to_vec();
         match self {
             GroveError::LockFile { path } => {

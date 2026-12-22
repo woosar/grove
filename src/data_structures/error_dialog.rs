@@ -90,11 +90,10 @@ impl ErrorDialog {
                 let detail_lines = wrap_text(&a.detail, detail_w);
                 for (i, d) in detail_lines.iter().enumerate() {
                     let (m, n) = if i == 0 { (a.marker.to_string(), a.name.clone()) } else { (" ".to_string(), String::new()) };
-                    let body = format!(" {m} {}{}", pad(&n, name_w), pad(d, detail_w));
                     lines.push(Line::from(vec![
                         Span::styled("│", t.s(t.border)),
-                        Span::styled(body[..2.min(body.len())].to_string(), t.s(marker_color)),
-                        Span::styled(body.get(2..).unwrap_or("").to_string(), if a.fine { t.dimmed() } else { t.text() }),
+                        Span::styled(format!(" {m}"), t.s(marker_color)),
+                        Span::styled(format!(" {}{}", pad(&n, name_w), pad(d, detail_w)), if a.fine { t.dimmed() } else { t.text() }),
                         Span::styled("│", t.s(t.border)),
                     ]));
                 }
