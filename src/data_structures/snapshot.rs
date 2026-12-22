@@ -229,3 +229,58 @@ impl Snapshot {
         candidate
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = GitOutput::run(&crate::helpers::to_os_args(args), dir);
+        assert!(out.ok(), "git {args:?}: {}", out.stderr_text());
+    }
+
+    /// Gives `file` a modification time that its index entry doesn't have. Days in the
+    /// past, so that the entry never looks "racily clean" to git.
+    fn make_stale(file: &Path, days_ago: u64) {
+        let time = SystemTime::now() - Duration::from_secs(days_ago * 24 * 60 * 60);
+        OpenOptions::new().write(true).open(file).unwrap().set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn background_reads_leave_the_index_alone() {
+        let root = std::env::temp_dir().join(format!("grove-snapshot-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let linked = root.join("linked");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "core.autocrlf", "false"]);
+        git(&repo, &["config", "user.name", "grove"]);
+        git(&repo, &["config", "user.email", "grove@example.com"]);
+        fs::write(repo.join("file.txt"), "content\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "init"]);
+        git(&repo, &["worktree", "add", "-q", "-b", "other", "../linked"]);
+        let indexes = || [repo.join(".git/index"), repo.join(".git/worktrees/linked/index")].map(|index| fs::read(index).unwrap());
+
+        make_stale(&repo.join("file.txt"), 1);
+        make_stale(&linked.join("file.txt"), 1);
+        let before = indexes();
+        assert!(!Snapshot::probe(&repo).is_empty());
+        assert!(indexes() == before, "probe rewrote an index");
+        let snap = Snapshot::load(&repo).unwrap();
+        assert!(indexes() == before, "load rewrote an index");
+        assert_eq!(snap.worktrees.len(), 2);
+        assert!(snap.status.changes.is_empty(), "a new modification time is not a change");
+
+        // the entries really were stale: a `git status` the user runs does refresh them
+        git(&repo, &["status"]);
+        git(&linked, &["status"]);
+        let after = indexes();
+        assert!(after[0] != before[0] && after[1] != before[1], "git status had nothing to refresh");
+        let _ = fs::remove_dir_all(root);
+    }
+}

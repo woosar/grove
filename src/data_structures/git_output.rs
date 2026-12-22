@@ -20,8 +20,12 @@ pub struct GitOutput {
 
 impl GitOutput {
     pub fn run(args: &[OsString], cwd: &Path) -> GitOutput {
+        Self::finish(Command::new("git"), args, cwd)
+    }
+
+    /// Runs `command`, a git command that may already have options, with `args` in `cwd`.
+    fn finish(mut command: Command, args: &[OsString], cwd: &Path) -> GitOutput {
         let started = Instant::now();
-        let mut command = Command::new("git");
         // tests build their repositories in the temp folder, which may itself be inside
         // one: keep git from finding that one
         #[cfg(test)]
@@ -52,10 +56,17 @@ impl GitOutput {
         }
     }
 
-    /// Runs a read-only query that has to succeed, returning stdout.
+    /// Runs a read-only query that has to succeed, returning stdout. It never takes
+    /// `index.lock`: grove runs these in the background, where the lock would make a git
+    /// command in another terminal fail, or stay behind if git is killed.
     pub fn read<S: AsRef<str>>(cwd: &Path, args: &[S]) -> Result<Vec<u8>> {
         let argv = to_os_args(args);
-        let out = Self::run(&argv, cwd);
+        let mut command = Command::new("git");
+        // `status` would write the refreshed index back
+        command.env("GIT_OPTIONAL_LOCKS", "0");
+        // `diff` does the same, but ignores GIT_OPTIONAL_LOCKS
+        command.args(["-c", "diff.autoRefreshIndex=false"]);
+        let out = Self::finish(command, &argv, cwd);
         if !out.ok() {
             bail!("{} failed: {}", command_line(&argv), lossy(&out.stderr).trim());
         }
