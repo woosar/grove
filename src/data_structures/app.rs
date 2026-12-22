@@ -477,12 +477,13 @@ impl App {
         }
         let g = self.theme.g.clone();
         let command = outcome.plan.display(&outcome.cwd);
-        match outcome.failure {
-            Some(report) => {
+        match (outcome.failure, outcome.stopped) {
+            (Some(report), _) => {
                 self.message(format!("{} {} failed", g.cross, truncate(&command, 80)), self.theme.err);
                 self.modals.push(Modal::Error(ErrorDialog::new(report)));
             }
-            None => {
+            (None, Some(problem)) => self.message(format!("{} {problem}", g.cross), self.theme.err),
+            (None, None) => {
                 if outcome.plan.show_output {
                     if outcome.stdout.trim().is_empty() {
                         self.message(format!("{} {command} — no output", g.check), self.theme.ok);
@@ -1071,7 +1072,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyEventState;
 
-    use super::super::JournalFilter;
+    use super::super::{JournalFilter, Step};
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) {
@@ -1263,6 +1264,97 @@ mod tests {
         assert_eq!(entries[0].via, "remedy");
         assert_eq!(entries[0].parent_id, Some(entries[1].id));
         assert!(entries[1].note.as_deref().unwrap_or("").contains("you chose"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_leftover_lock_is_removed_after_asking_and_the_plan_carries_on() {
+        let (root, repo) = scenario("lock");
+        let mut app = app_for(&repo, &root);
+        settle(&mut app);
+        let lock = repo.join(".git").join("index.lock");
+        let file = std::fs::File::create(&lock).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3 * 3600)).unwrap();
+        drop(file);
+        // the first step works; running it a second time would fail
+        app.execute(Plan::git(&["branch", "new"]).and(&["add", "Cargo.toml"]).and(&["commit", "-m", "locked"]), "t".into(), "t".into(), None);
+        settle(&mut app);
+        let Some(Modal::Error(dialog)) = app.modals.last() else { panic!("no error dialog:\n{}", render(&mut app)) };
+        assert!(matches!(dialog.report.error, GroveError::LockFile { .. }), "{:?}", dialog.report.error);
+        assert_eq!(dialog.report.affected[0].name, ".git/index.lock");
+        assert_eq!(dialog.report.affected[0].detail, "created 3h ago");
+        assert_eq!(dialog.report.remedies[1].warning, None);
+        let screen = render(&mut app);
+        assert!(screen.contains("rm .git/index.lock && git add Cargo.toml && git commit -m locked"), "{screen}");
+
+        // trying again without removing it fails the same way
+        press(&mut app, KeyCode::Char('r'));
+        settle(&mut app);
+        assert!(lock.exists());
+        assert!(matches!(app.modals.last(), Some(Modal::Error(_))));
+
+        press(&mut app, KeyCode::Char('F'));
+        assert!(matches!(app.modals.last(), Some(Modal::Confirm(_))));
+        press(&mut app, KeyCode::Enter);
+        settle(&mut app);
+        assert!(lock.exists(), "removed without a clear yes");
+        press(&mut app, KeyCode::Char('Y'));
+        settle(&mut app);
+        assert!(app.modals.is_empty(), "{}", render(&mut app));
+        assert!(!lock.exists());
+        assert_eq!(journal(&app, false)[0].argv, ["commit", "-m", "locked"]);
+        assert_eq!(journal(&app, false)[0].exit_code, Some(0));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_lock_in_another_worktree_is_handled_in_that_worktree() {
+        let (root, repo) = scenario("lock-wt");
+        let wt = root.join("repo.wt").join("log-graph");
+        let mut app = app_for(&repo, &root);
+        settle(&mut app);
+        let lock = repo.join(".git").join("worktrees").join("log-graph").join("index.lock");
+        std::fs::write(&lock, "").unwrap();
+        std::fs::write(wt.join("lanes.rs"), "edited").unwrap();
+        let edited_here = std::fs::read_to_string(repo.join("Cargo.toml")).unwrap();
+        let plan = Plan::git(&["reset", "--hard", "HEAD"]).and(&["clean", "-fd"]).then(InternalOp::GoTo(ScreenId::Branches)).in_dir(wt.clone());
+        app.execute(plan, "t".into(), "t".into(), None);
+        settle(&mut app);
+        let Some(Modal::Error(dialog)) = app.modals.last() else { panic!("no error dialog:\n{}", render(&mut app)) };
+        assert!(matches!(dialog.report.error, GroveError::LockFile { .. }), "{:?}", dialog.report.error);
+        assert_eq!(dialog.report.affected[0].name, "../../repo/.git/worktrees/log-graph/index.lock");
+        assert!(dialog.report.remedies[1].warning.is_some(), "the lock is brand new");
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Char('Y'));
+        settle(&mut app);
+        assert!(!lock.exists());
+        assert_eq!(std::fs::read_to_string(wt.join("lanes.rs")).unwrap().trim_end(), "fn lanes() {}");
+        assert_eq!(std::fs::read_to_string(repo.join("Cargo.toml")).unwrap(), edited_here, "the active worktree was reset");
+        assert_eq!(app.screen, ScreenId::Branches, "the follow-up didn't run");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_removed_stops_the_plan() {
+        let (root, repo) = scenario("lock-stuck");
+        let mut app = app_for(&repo, &root);
+        settle(&mut app);
+        let dir = repo.join(".git").join("dir.lock");
+        std::fs::create_dir(&dir).unwrap();
+        let mut plan = Plan::git(&["branch", "new"]).then(InternalOp::GoTo(ScreenId::Branches));
+        plan.steps.insert(0, Step::RemoveLock(dir.clone()));
+        app.execute(plan, "t".into(), "t".into(), None);
+        settle(&mut app);
+        assert!(dir.exists());
+        assert!(journal(&app, false).is_empty(), "git ran anyway");
+        assert_eq!(app.screen, ScreenId::Dashboard, "the follow-up ran anyway");
+        let screen = render(&mut app);
+        assert!(screen.contains("couldn't delete .git/dir.lock: it isn't a regular file"), "{screen}");
+
+        // only files named *.lock, and one that is gone already is fine
+        assert!(crate::helpers::remove_lock_file(&repo.join("Cargo.toml")).is_err());
+        assert!(repo.join("Cargo.toml").exists());
+        assert!(crate::helpers::remove_lock_file(&repo.join(".git").join("gone.lock")).is_ok());
         let _ = std::fs::remove_dir_all(root);
     }
 

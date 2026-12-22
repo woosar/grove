@@ -13,6 +13,8 @@ pub enum Step {
     /// Delete a removed worktree's directory if git left it behind, then the parent
     /// directories that are empty now, stopping below `stop_at`.
     RemoveDir { path: PathBuf, stop_at: PathBuf },
+    /// Delete a lock file another git command left behind. Stops the plan if it can't.
+    RemoveLock(PathBuf),
 }
 
 impl Step {
@@ -24,6 +26,7 @@ impl Step {
                 format!("cp {} → {}/", names.join(" "), relative_to(to, cwd))
             }
             Step::RemoveDir { path, .. } => format!("clean up {}", relative_to(path, cwd)),
+            Step::RemoveLock(path) => format!("rm {}", relative_to(path, cwd)),
         }
     }
 }

@@ -1,0 +1,6 @@
+remote: error: cannot lock ref 'refs/heads/main': Unable to create 'C:/srv/repo.git/./refs/heads/main.lock': File exists.        
+remote: 
+remote: Another git process seems to be running in this repository, or the lock file may be stale        
+To ../repo.git
+ ! [remote rejected] main -> main (reference already exists)
+error: failed to push some refs to '../repo.git'

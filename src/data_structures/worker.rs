@@ -7,10 +7,10 @@ use std::thread;
 use ratatui::style::Style;
 
 use super::{
-    Commit, CommitDetail, ErrorReport, GitOutput, Job, JobResult, Journal, JournalEntry, PipelineEvent, PreflightInfo,
+    Commit, CommitDetail, ErrorReport, GitOutput, Job, JobResult, Journal, JournalEntry, PipelineEvent, Plan, PreflightInfo,
     RunOutcome, RunRequest, ShellProcess, Snapshot, Step, StepState, StyledLine,
 };
-use crate::helpers::{cd_target, force_console_color, is_mutating, lexical_join, local_hms, lossy, next_dir, norm_path, now_ms, remove_leftover_dir, to_string_args};
+use crate::helpers::{cd_target, force_console_color, is_mutating, lexical_join, local_hms, lossy, next_dir, norm_path, now_ms, relative_to, remove_leftover_dir, remove_lock_file, to_string_args};
 
 /// Runs the steps in order, stopping at the first that doesn't succeed. A step that is
 /// just `cd` moves the following steps; grove handles it, since a shell would forget.
@@ -164,11 +164,12 @@ impl Worker {
             cwd: req.cwd.clone(),
             entry_ids: Vec::new(),
             failure: None,
+            stopped: None,
             stdout: String::new(),
             warnings: Vec::new(),
         };
         let repo_root = norm_path(&req.snapshot.common_dir);
-        for step in &req.plan.steps {
+        for (i, step) in req.plan.steps.iter().enumerate() {
             match step {
                 Step::Git(args) => {
                     let sargs = to_string_args(args);
@@ -215,7 +216,8 @@ impl Worker {
                     outcome.entry_ids.extend(id);
                     outcome.stdout.push_str(&out.stdout_text());
                     if !out.ok() {
-                        outcome.failure = Some(ErrorReport::build(&sargs, &out, id, &req.snapshot));
+                        let retry = Plan { steps: req.plan.steps[i..].to_vec(), cwd: Some(req.cwd.clone()), ..req.plan.clone() };
+                        outcome.failure = Some(ErrorReport::build(&sargs, &out, id, &req.snapshot, &retry));
                         break;
                     }
                 }
@@ -235,12 +237,18 @@ impl Worker {
                         outcome.warnings.push(format!("couldn't delete {}: {e}", path.display()));
                     }
                 }
+                Step::RemoveLock(path) => {
+                    if let Err(e) = remove_lock_file(path) {
+                        outcome.stopped = Some(format!("couldn't delete {}: {e}. The steps after it didn't run.", relative_to(path, cwd)));
+                        break;
+                    }
+                }
             }
         }
         if let (Some(parent), Some(first)) = (req.parent, outcome.entry_ids.first())
             && let Ok(j) = journal.lock()
         {
-            let result = if outcome.failure.is_some() { "It failed too." } else { "It succeeded." };
+            let result = if outcome.failure.is_some() || outcome.stopped.is_some() { "It failed too." } else { "It succeeded." };
             let _ = j.append_note(
                 parent,
                 &format!(
