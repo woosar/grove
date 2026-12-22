@@ -20,7 +20,7 @@ The workflow reads the merged pull request's branch type and its labels:
   bash .github/scripts/next-version.sh v0.3.1 feature/12-copy-pipeline-output not-breaking   # v0.4.0
   ```
 
-The branch type says what kind of change it is. That is why the type in the branch name matters (see `.claude/rules/git-workflow.md`): a feature on a `fix/` branch ships as a patch.
+The branch type says what kind of change it is. That is why the type in the branch name matters (see `.claude/workflow/starting-work.md`): a feature on a `fix/` branch ships as a patch.
 
 ## What each bump means
 
